@@ -726,9 +726,10 @@ pub fn redact(text: &str) -> String {
 /// suffix too would mask `passed: 3` and `"author": …`, which are common in logs and manifests.
 /// `pass` is the exception: it is also an ordinary word ending (`bypass`, `compass`), so it
 /// matches only alone or after a `_`/`-` separator (`db_pass`). Accepted cost: a camelCase
-/// `dbPass` is not caught.
+/// `dbPass` is not caught. A `key` suffix after `secret`, `encryption` or `signing` also counts
+/// (`flask_secret_key`, `authSecretKey`, `encryption_key`), since those name key material.
 static CONFIG_SECRET_RES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    let key = r"(?:[A-Za-z0-9_-]*?(?:api[_-]?key|apikey|password|passwd|secret|token|private[_-]?key|private|preshared[_-]?key|authorization|auth|cookie)|(?:[A-Za-z0-9]*[_-])?pass)";
+    let key = r"(?:[A-Za-z0-9_-]*?(?:api[_-]?key|apikey|password|passwd|(?:secret|encryption|signing)[_-]?key|secret|token|private[_-]?key|private|preshared[_-]?key|authorization|auth|cookie)|(?:[A-Za-z0-9]*[_-])?pass)";
     let re = |p: String| Regex::new(&p).expect("CONFIG_SECRET_RES are valid compile-time patterns");
     vec![
         (
@@ -748,7 +749,7 @@ static CONFIG_SECRET_RES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         // word (`Bearer <token>`, `a=1; b=2`). Before the key rule below, which would mask only
         // the first word. Matches `> Authorization:` in `curl -v` output too.
         (
-            re(r"(?i)(\b(?:proxy-)?authorization\s*:\s*|\b(?:set-)?cookie\s*:\s*)[^\r\n]+".into()),
+            re(r"(?i)(\b(?:proxy-)?authorization[ \t]*:[ \t]*|\b(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]+".into()),
             "${1}«REDACTED-SECRET»",
         ),
         (
@@ -756,7 +757,10 @@ static CONFIG_SECRET_RES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
             "${1}«REDACTED-SECRET»${2}",
         ),
         (
-            re(format!(r#"(?i)(\b{key}\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)"#)),
+            // `[ \t]*`, not `\s*`: a key with nothing after it on its line is a section header
+            // (`auth:` opening a YAML block). Spanning the newline took the next line's key as
+            // the value and so skipped that line's real secret.
+            re(format!(r#"(?i)(\b{key}[ \t]*[:=][ \t]*)("[^"]*"|'[^']*'|\S+)"#)),
             "${1}«REDACTED-SECRET»",
         ),
         (re(r"[A-Za-z0-9+/]{43}=".into()), "«REDACTED-SECRET»"),
@@ -1219,6 +1223,36 @@ impl Masker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Key-material names ending in `key`, and a YAML block whose header key is itself
+    /// secret-named (`auth:`): before the fix the header swallowed the next line's key, so the
+    /// real value under it printed in clear.
+    #[test]
+    fn redact_config_masks_key_material_and_block_children() {
+        let yaml = "auth:\n  apikey: 3d8f0000aaaa\n  type: null\ngeneral:\n  flask_secret_key: 0ca50000bbbb\n  port: 6767\nplex:\n  encryption_key: 22yc0000cccc\n";
+        let out = redact_config(yaml);
+        for leaked in ["3d8f0000aaaa", "0ca50000bbbb", "22yc0000cccc"] {
+            assert!(!out.contains(leaked), "{leaked} survived: {out}");
+        }
+        assert!(
+            out.contains("  type: null\n"),
+            "neighbouring line damaged: {out}"
+        );
+        assert!(
+            out.contains("  port: 6767\n"),
+            "neighbouring line damaged: {out}"
+        );
+        assert_eq!(out.lines().count(), yaml.lines().count());
+        let json = r#"{"auth": false, "authSecretKey": "tsec_0000dddd", "signing_key": "eeee"}"#;
+        let out = redact_config(json);
+        assert!(
+            !out.contains("tsec_0000dddd") && !out.contains("eeee"),
+            "{out}"
+        );
+        // A key that merely ends in `key` with no key-material word before it is not masked.
+        assert_eq!(redact_config("sort_key: name"), "sort_key: name");
+        assert_eq!(redact_config(&out), out, "idempotent");
+    }
 
     #[test]
     fn redact_config_covers_labelled_and_structured_secrets() {
