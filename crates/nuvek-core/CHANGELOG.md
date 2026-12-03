@@ -6,6 +6,12 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.1.1](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.1.0...nuvek-core-v1.1.1) - 2026-12-03
+
+### Other
+
+- *(util)* let a joined reader leave the thread count before asserting ([#16](https://github.com/jean1880/nuvek-core/pull/16))
+
 ## [1.1.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.0.2...nuvek-core-v1.1.0) - 2026-12-03
 
 ### Added
