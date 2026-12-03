@@ -58,7 +58,7 @@ jobs:
       # dependency in, so each nuvek-core feature is also built on its own.
       - name: Each nuvek-core feature alone
         run: |
-          for f in net ssh scrub log metrics git tracing mcp hook digest gateway; do
+          for f in net ssh scrub log metrics git tracing mcp mcp-result hook digest gateway; do
             echo "::group::$f"
             cargo check --locked -p nuvek-core --no-default-features --features "$f"
             echo "::endgroup::"
