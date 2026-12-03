@@ -1,11 +1,53 @@
-//! MCP transport utilities for standard I/O with legacy/modern handshake compatibility.
+//! MCP server helpers.
 //!
-//! Bridges differences between legacy MCP clients (like Claude Code, which begin with `initialize`)
-//! and modern stateless MCP clients (like Antigravity / Gemini CLI, which probe with `server/discover`
-//! before initializing).
+//! - `mcp` feature: [`stdio`], a standard I/O transport with legacy/modern handshake
+//!   compatibility. It bridges legacy MCP clients (like Claude Code, which begin with `initialize`)
+//!   and modern stateless clients (like Antigravity / Gemini CLI, which probe with
+//!   `server/discover` before initializing).
+//! - `mcp-result` feature: [`tool_result`] and [`json_tool_result`], which turn a tool's `Result`
+//!   into an `rmcp` [`CallToolResult`] whose `is_error` flag is set on failure, so a caller can
+//!   tell a failed call from data without parsing the text.
 
+#[cfg(feature = "mcp")]
 use std::io::Cursor;
+#[cfg(feature = "mcp")]
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+
+#[cfg(feature = "mcp-result")]
+pub use rmcp::model::CallToolResult;
+#[cfg(feature = "mcp-result")]
+use rmcp::model::ContentBlock;
+
+/// A text tool result: `Ok(text)` succeeds with that text; `Err(e)` is an error result whose text
+/// is `Error: {e:#}` (the alternate form prints an `anyhow` error's whole cause chain).
+///
+/// Use this instead of returning `Error: …` as a plain string: an error result carries
+/// `is_error: true`, so an MCP client can tell a failed call from a successful one.
+#[cfg(feature = "mcp-result")]
+pub fn tool_result<E: std::fmt::Display>(r: Result<String, E>) -> CallToolResult {
+    match r {
+        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("Error: {e:#}"))]),
+    }
+}
+
+/// A JSON tool result: `Ok(value)` succeeds with the value pretty-printed; `Err(e)` behaves as in
+/// [`tool_result`].
+///
+/// A value that cannot be serialised (which `serde_json::Value` never is in practice) becomes an
+/// error result rather than a panic.
+#[cfg(feature = "mcp-result")]
+pub fn json_tool_result<E: std::fmt::Display>(r: Result<serde_json::Value, E>) -> CallToolResult {
+    match r {
+        Ok(v) => match serde_json::to_string_pretty(&v) {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: serialise: {e}"))])
+            }
+        },
+        Err(e) => tool_result::<E>(Err(e)),
+    }
+}
 
 /// Create a standard I/O transport pair that is cross-compatible with both legacy MCP clients
 /// and modern clients probing with `server/discover`.
@@ -13,6 +55,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 /// If a client sends `server/discover`, this transport intercepts the probe, immediately returns
 /// `-32601 Method not found` to stdout, and seamlessly forwards the subsequent `initialize`
 /// request to the underlying server.
+#[cfg(feature = "mcp")]
 pub async fn stdio() -> std::io::Result<(impl AsyncRead + Send + Unpin + 'static, tokio::io::Stdout)>
 {
     let mut stdin = BufReader::new(tokio::io::stdin());
@@ -68,5 +111,47 @@ mod tests {
     fn test_initialize_passthrough() {
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         assert!(!line.contains("\"server/discover\""));
+    }
+}
+
+#[cfg(all(test, feature = "mcp-result"))]
+mod result_tests {
+    use super::*;
+
+    fn text(r: &CallToolResult) -> String {
+        let v = serde_json::to_value(r).expect("serialise result");
+        v["content"][0]["text"]
+            .as_str()
+            .expect("text block")
+            .to_string()
+    }
+
+    #[test]
+    fn ok_text_is_success() {
+        let r = tool_result::<String>(Ok("hello".into()));
+        assert_eq!(r.is_error, Some(false));
+        assert_eq!(text(&r), "hello");
+    }
+
+    #[test]
+    fn err_sets_is_error_and_keeps_the_cause_chain() {
+        let e = anyhow::anyhow!("root cause").context("reading body");
+        let r = tool_result::<anyhow::Error>(Err(e));
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(text(&r), "Error: reading body: root cause");
+    }
+
+    #[test]
+    fn json_ok_is_pretty_printed_success() {
+        let r = json_tool_result::<String>(Ok(serde_json::json!({"a": 1, "é": "ü"})));
+        assert_eq!(r.is_error, Some(false));
+        assert_eq!(text(&r), "{\n  \"a\": 1,\n  \"é\": \"ü\"\n}");
+    }
+
+    #[test]
+    fn json_err_is_error() {
+        let r = json_tool_result::<&str>(Err("boom"));
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(text(&r), "Error: boom");
     }
 }

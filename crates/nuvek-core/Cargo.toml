@@ -35,6 +35,8 @@ metrics = ["dep:serde", "dep:serde_json"]
 git = []
 tracing = ["dep:tracing-subscriber"]
 mcp = ["dep:tokio", "dep:serde_json"]
+# Map a tool's Result onto an MCP CallToolResult, setting is_error on failure.
+mcp-result = ["dep:rmcp", "dep:serde_json"]
 hook = ["dep:serde_json"]
 digest = ["dep:sha2"]
 # OpenAI-compatible LLM gateway client with route counters (needs http + metrics).
@@ -53,6 +55,7 @@ fancy-regex = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

@@ -35,3 +35,5 @@ regex = "1"
 fancy-regex = "0.14"
 base64 = "0.22"
 libc = "0.2"
+# Only the model types: no transport, macros or server runtime.
+rmcp = { version = "3.12", default-features = false }

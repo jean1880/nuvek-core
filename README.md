@@ -99,6 +99,7 @@ redacts secrets does not build an HTTP stack. Every feature gates a module and b
 | `net` | no | `http` | `reqwest` client construction with a timeout |
 | `ssh` | no | `ssh` | `Ssh::new(host, users)`: batch mode, bounded output and timeout |
 | `mcp` | no | `mcp` | stdio MCP transport helpers |
+| `mcp-result` | no | `mcp` | `tool_result` / `json_tool_result`: a tool's `Result` as an `rmcp` `CallToolResult` with `is_error` set on failure (adds `rmcp` model types only) |
 | `hook` | no | `hook` | Agent-harness hook input and context-injection output |
 | `digest` | no | `digest` | SHA-256 content keys |
 | `gateway` | no | `gateway` | OpenAI-compatible chat-completions client with route counters (enables `net` and `metrics`) |

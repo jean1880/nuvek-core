@@ -63,7 +63,7 @@ pub mod hook;
 pub mod http;
 #[cfg(feature = "log")]
 pub mod log;
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", feature = "mcp-result"))]
 pub mod mcp;
 #[cfg(feature = "metrics")]
 pub mod metrics;
