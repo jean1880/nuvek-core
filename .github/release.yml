@@ -1,0 +1,17 @@
+# Categories for GitHub's generated release notes (the "Generate release notes" button, or
+# `gh api repos/jean1880/nuvek-core/releases/generate-notes -f tag_name=<tag>`).
+# A pull request lands in the first category whose label it carries.
+changelog:
+  exclude:
+    labels: [duplicate, invalid, wontfix]
+  categories:
+    - title: Features
+      labels: [enhancement]
+    - title: Fixes
+      labels: [bug]
+    - title: Documentation
+      labels: [documentation]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Other changes
+      labels: ["*"]
