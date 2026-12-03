@@ -6,6 +6,12 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.0.2](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.0.1...nuvek-core-v1.0.2) - 2026-12-03
+
+### Fixed
+
+- *(scrub)* mask key-material names and stop key rules spanning a newline ([#12](https://github.com/jean1880/nuvek-core/pull/12))
+
 ## [1.0.1](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.0.0...nuvek-core-v1.0.1) - 2026-11-27
 
 ### Fixed
