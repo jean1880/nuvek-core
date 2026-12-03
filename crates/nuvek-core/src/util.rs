@@ -498,6 +498,20 @@ mod tests {
             .expect("a Threads line")
     }
 
+    /// The thread count once it falls to `want`, or after 500 ms. `join` returns when a thread
+    /// clears its tid, a moment before the kernel drops it from `Threads:`, so a joined reader
+    /// can still be counted briefly. A reader that never stopped is still counted at the end.
+    fn threads_settled(want: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let n = threads();
+            if n <= want || Instant::now() >= deadline {
+                return n;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A descendant that left the group and writes forever: the call still returns within the
     /// timeout plus the grace period, and leaves no thread or descriptor behind. In its own
     /// process, so other tests' threads and descriptors do not disturb the counts.
@@ -523,7 +537,11 @@ mod tests {
                     "returned after {took:?}"
                 );
                 assert_eq!(open_fds(), fds, "a pipe end was left open");
-                assert_eq!(threads(), nthreads, "a reader thread was left running");
+                assert_eq!(
+                    threads_settled(nthreads),
+                    nthreads,
+                    "a reader thread was left running"
+                );
             },
         );
     }
