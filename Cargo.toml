@@ -28,12 +28,12 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 neo4rs = "0.8"
-sha2 = "0.10"
-md-5 = "0.10"
+sha2 = "0.11"
+md-5 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 fancy-regex = "0.21"
-base64 = "0.22"
+base64 = "0.23"
 libc = "0.2"
 # Only the model types: no transport, macros or server runtime.
 rmcp = { version = "3.12", default-features = false }
