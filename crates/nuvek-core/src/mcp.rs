@@ -101,16 +101,19 @@ pub async fn stdio() -> std::io::Result<(impl AsyncRead + Send + Unpin + 'static
     Ok((reader, tokio::io::stdout()))
 }
 
-/// Read one line of at most `limit` bytes. A line that reaches the limit without a newline is an
-/// `InvalidData` error; EOF before a newline returns what was read.
+/// Read one line whose message data (excluding the terminating newline) is at most `limit` bytes,
+/// as rmcp counts it. Longer data is an `InvalidData` error; EOF before a newline returns what was
+/// read.
 #[cfg(feature = "mcp")]
 async fn read_first_line<R>(reader: &mut R, limit: u64) -> std::io::Result<String>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
     let mut line = String::new();
-    let n = (&mut *reader).take(limit).read_line(&mut line).await?;
-    if n as u64 >= limit && !line.ends_with('\n') {
+    // One extra byte leaves room for the newline after a message of exactly `limit` bytes.
+    let n = (&mut *reader).take(limit + 1).read_line(&mut line).await?;
+    let data = n as u64 - u64::from(line.ends_with('\n'));
+    if data > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("first MCP message exceeds {limit} bytes"),
@@ -135,6 +138,25 @@ mod first_line_tests {
     #[tokio::test]
     async fn a_line_past_the_limit_is_refused() {
         let mut r = BufReader::new(&[b'x'; 100][..]);
+        let err = read_first_line(&mut r, 16).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn exactly_the_limit_is_accepted_with_or_without_a_newline() {
+        let mut with_nl = vec![b'x'; 16];
+        with_nl.push(b'\n');
+        let mut r = BufReader::new(&with_nl[..]);
+        assert_eq!(read_first_line(&mut r, 16).await.unwrap().len(), 17);
+        let mut r = BufReader::new(&[b'x'; 16][..]);
+        assert_eq!(read_first_line(&mut r, 16).await.unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn one_byte_over_the_limit_is_refused_even_with_a_newline() {
+        let mut over = vec![b'x'; 17];
+        over.push(b'\n');
+        let mut r = BufReader::new(&over[..]);
         let err = read_first_line(&mut r, 16).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
