@@ -49,19 +49,25 @@ pub fn json_tool_result<E: std::fmt::Display>(r: Result<serde_json::Value, E>) -
     }
 }
 
+/// The largest first message [`stdio`] will buffer while sniffing for `server/discover`. It matches
+/// rmcp's own per-message limit, so this pre-read is never the unbounded step.
+#[cfg(feature = "mcp")]
+pub const MAX_FIRST_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Create a standard I/O transport pair that is cross-compatible with both legacy MCP clients
 /// and modern clients probing with `server/discover`.
 ///
 /// If a client sends `server/discover`, this transport intercepts the probe, immediately returns
 /// `-32601 Method not found` to stdout, and seamlessly forwards the subsequent `initialize`
 /// request to the underlying server.
+///
+/// A first line longer than [`MAX_FIRST_LINE_BYTES`] is refused with `InvalidData` rather than
+/// buffered.
 #[cfg(feature = "mcp")]
 pub async fn stdio() -> std::io::Result<(impl AsyncRead + Send + Unpin + 'static, tokio::io::Stdout)>
 {
     let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut first_line = String::new();
-
-    stdin.read_line(&mut first_line).await?;
+    let first_line = read_first_line(&mut stdin, MAX_FIRST_LINE_BYTES).await?;
 
     let initial_buf = if first_line.contains("\"server/discover\"") {
         let id = serde_json::from_str::<serde_json::Value>(&first_line)
@@ -93,6 +99,73 @@ pub async fn stdio() -> std::io::Result<(impl AsyncRead + Send + Unpin + 'static
 
     let reader = Cursor::new(initial_buf).chain(stdin.into_inner());
     Ok((reader, tokio::io::stdout()))
+}
+
+/// Read one line whose message data (excluding the terminating newline) is at most `limit` bytes,
+/// as rmcp counts it. Longer data is an `InvalidData` error; EOF before a newline returns what was
+/// read.
+#[cfg(feature = "mcp")]
+async fn read_first_line<R>(reader: &mut R, limit: u64) -> std::io::Result<String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut line = String::new();
+    // One extra byte leaves room for the newline after a message of exactly `limit` bytes.
+    let n = (&mut *reader).take(limit + 1).read_line(&mut line).await?;
+    let data = n as u64 - u64::from(line.ends_with('\n'));
+    if data > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("first MCP message exceeds {limit} bytes"),
+        ));
+    }
+    Ok(line)
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod first_line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_line_within_the_limit_is_returned_and_the_rest_stays_buffered() {
+        let mut r = BufReader::new(&b"{\"id\":1}\nnext\n"[..]);
+        assert_eq!(read_first_line(&mut r, 64).await.unwrap(), "{\"id\":1}\n");
+        let mut rest = String::new();
+        r.read_line(&mut rest).await.unwrap();
+        assert_eq!(rest, "next\n");
+    }
+
+    #[tokio::test]
+    async fn a_line_past_the_limit_is_refused() {
+        let mut r = BufReader::new(&[b'x'; 100][..]);
+        let err = read_first_line(&mut r, 16).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn exactly_the_limit_is_accepted_with_or_without_a_newline() {
+        let mut with_nl = vec![b'x'; 16];
+        with_nl.push(b'\n');
+        let mut r = BufReader::new(&with_nl[..]);
+        assert_eq!(read_first_line(&mut r, 16).await.unwrap().len(), 17);
+        let mut r = BufReader::new(&[b'x'; 16][..]);
+        assert_eq!(read_first_line(&mut r, 16).await.unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn one_byte_over_the_limit_is_refused_even_with_a_newline() {
+        let mut over = vec![b'x'; 17];
+        over.push(b'\n');
+        let mut r = BufReader::new(&over[..]);
+        let err = read_first_line(&mut r, 16).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn eof_without_a_newline_returns_what_was_read() {
+        let mut r = BufReader::new(&b"short"[..]);
+        assert_eq!(read_first_line(&mut r, 64).await.unwrap(), "short");
+    }
 }
 
 #[cfg(test)]
