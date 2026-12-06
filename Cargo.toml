@@ -32,7 +32,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
-fancy-regex = "0.14"
+fancy-regex = "0.21"
 base64 = "0.22"
 libc = "0.2"
 # Only the model types: no transport, macros or server runtime.
