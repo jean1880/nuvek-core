@@ -6,6 +6,12 @@ All notable changes to `nuvek-chroma` are documented here. The format is based o
 
 ## [Unreleased]
 
+## [1.0.1](https://github.com/jean1880/nuvek-core/compare/nuvek-chroma-v1.0.0...nuvek-chroma-v1.0.1) - 2026-12-06
+
+### Other
+
+- *(deps)* bump sha2, md-5 to 0.11 and base64 to 0.23 ([#19](https://github.com/jean1880/nuvek-core/pull/19))
+
 ## [1.0.0] - 2026-10-26
 
 ### Added
