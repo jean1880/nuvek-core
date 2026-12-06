@@ -2622,6 +2622,15 @@ mod tests {
         );
     }
 
+    /// The base64 engine encodes a known vector and decodes it back unchanged.
+    #[test]
+    fn base64_round_trips_a_known_vector() {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        assert_eq!(engine.encode("abc"), "YWJj");
+        assert_eq!(engine.decode("YWJj").expect("valid base64"), b"abc");
+    }
+
     /// Authorization: Basic — the encoded text shares NO substring with the password, so literal
     /// matching cannot see it. This is the case that makes decode-and-check worth the complexity.
     #[test]

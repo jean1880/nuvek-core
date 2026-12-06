@@ -122,6 +122,17 @@ const COLLECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Ids per delete request. One request for a whole sweep (thousands of ids) outran its timeout.
 pub const DELETE_BATCH: usize = 500;
 
+/// Lowercase hex MD5 of `bytes` (digest 0.11 output no longer implements `LowerHex`).
+fn md5_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    Md5::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(32), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
 /// Identity of a cache partition: WHICH task is caching, with WHICH model. Every lookup is
 /// filtered to a matching scope, so two different tasks can never read each other's entries no
 /// matter how close their embeddings land — the structural fix for cross-task false hits
@@ -144,7 +155,7 @@ impl<'a> CacheScope<'a> {
     /// even for an identical key.
     fn entry_id(&self, key: &str) -> String {
         let salted = format!("{}\0{}\0{}", self.namespace, self.model, key);
-        format!("{:x}", Md5::digest(salted.as_bytes()))
+        md5_hex(salted.as_bytes())
     }
 
     /// Chroma `where` filter restricting a lookup to this scope.
@@ -1173,8 +1184,13 @@ mod tests {
     #[test]
     fn md5_cache_id_matches_python_hexdigest() {
         // Python: hashlib.md5(b"hello").hexdigest()
-        let id = format!("{:x}", Md5::digest(b"hello"));
+        let id = md5_hex(b"hello");
         assert_eq!(id, "5d41402abc4b2a76b9719d911017c592");
+    }
+
+    #[test]
+    fn md5_of_abc_matches_known_vector() {
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
     }
 
     #[test]
