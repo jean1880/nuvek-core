@@ -18,6 +18,8 @@ permissions:
 
 jobs:
   review:
+    # The review reads GitHub's dependency graph, so it runs only there.
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
