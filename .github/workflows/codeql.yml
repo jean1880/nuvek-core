@@ -27,7 +27,7 @@ jobs:
     # A draft is analysed once it is marked ready for review (it cannot merge before). The CodeQL
     # action talks to GitHub's code-scanning API, so the job runs only there.
     if: ${{ github.server_url == 'https://github.com' && !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     # actions: read lets the upload look up its own workflow run, which a Dependabot pull
     # request's token cannot do otherwise.

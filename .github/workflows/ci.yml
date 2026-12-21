@@ -32,7 +32,7 @@ env:
 jobs:
   check:
     name: fmt, clippy, test, docs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +70,7 @@ jobs:
 
   msrv:
     name: MSRV (1.90)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,7 +89,7 @@ jobs:
 
   deny:
     name: cargo-deny (${{ matrix.checks }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -107,7 +107,7 @@ jobs:
 
   secrets:
     name: gitleaks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,7 +131,7 @@ jobs:
   release-pr:
     name: release PR
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.PUBLISH == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     # One release run at a time per branch, and a running one is never cancelled half-way.
     concurrency:
@@ -157,7 +157,7 @@ jobs:
     # Every gate job above passed on this exact commit, in this run.
     needs: [check, msrv, deny, secrets]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.PUBLISH == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     concurrency:
       group: release-plz-${{ github.ref }}
