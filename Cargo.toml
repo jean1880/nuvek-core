@@ -17,7 +17,7 @@ homepage = "https://github.com/jean1880/nuvek-core"
 # Members pull these with `foo.workspace = true` and never pin a version themselves.
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: Value::Object keeps insertion order instead of sorting keys, so a rewritten
 # JSON document diffs only where it changed.
@@ -32,7 +32,7 @@ sha2 = "0.11"
 md-5 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 base64 = "0.23"
 libc = "0.2"
 # Only the model types: no transport, macros or server runtime.
