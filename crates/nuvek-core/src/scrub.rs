@@ -35,7 +35,8 @@
 use crate::util::command_output_timeout;
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -72,10 +73,70 @@ static SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
         // A Discord webhook URL is its own credential: anyone holding it can post.
         r"|discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]{20,}",
-        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
+        r"|-----BEGIN (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY-----)",
     ))
     .expect("SECRET_RE is a valid compile-time constant")
 });
+
+static KEY_TAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:[A-Za-z0-9+/=\s]|\\[rn])*-----END (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY-----",
+    )
+    .expect("KEY_TAIL_RE is a valid compile-time constant")
+});
+
+static KEY_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----(BEGIN|END) ((?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*)PRIVATE KEY-----")
+        .expect("KEY_MARKER_RE is a valid compile-time constant")
+});
+
+/// A BEGIN or END line of a PEM private key.
+struct KeyMarker<'a> {
+    begins: bool,
+    label: &'a str,
+    span: std::ops::Range<usize>,
+}
+
+/// Replaces each PEM private key until every label it opened is closed, or else to the end of the text.
+fn redact_key_blocks(text: &str) -> Cow<'_, str> {
+    let markers: Vec<KeyMarker> = KEY_MARKER_RE
+        .captures_iter(text)
+        .filter_map(|found| {
+            Some(KeyMarker {
+                begins: found.get(1)?.as_str() == "BEGIN",
+                label: found.get(2)?.as_str(),
+                span: found.get(0)?.range(),
+            })
+        })
+        .collect();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut unclosed: HashMap<&str, usize> = HashMap::new();
+    for marker in &markers {
+        if marker.begins {
+            if unclosed.is_empty() {
+                out.push_str(&text[copied..marker.span.start]);
+                out.push_str(PLACEHOLDER);
+            }
+            *unclosed.entry(marker.label).or_default() += 1;
+        } else if let Some(count) = unclosed.get_mut(marker.label) {
+            *count -= 1;
+            if *count == 0 {
+                unclosed.remove(marker.label);
+            }
+            if unclosed.is_empty() {
+                copied = marker.span.end;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    if unclosed.is_empty() {
+        out.push_str(&text[copied..]);
+    }
+    Cow::Owned(out)
+}
 
 /// Secret-bearing SURFACES: matches the path/operation that handles secrets (not the value).
 /// Uses lookaround → `fancy-regex`.
@@ -708,7 +769,9 @@ pub fn redact(text: &str) -> String {
     if text.is_empty() {
         return text.to_string();
     }
-    SECRET_RE.replace_all(text, PLACEHOLDER).into_owned()
+    let text = redact_key_blocks(text);
+    let text = SECRET_RE.replace_all(&text, PLACEHOLDER);
+    KEY_TAIL_RE.replace_all(&text, PLACEHOLDER).into_owned()
 }
 
 /// Configuration-shaped secrets that carry no token prefix, so [`redact`] cannot see them: a value
@@ -794,7 +857,7 @@ pub fn redact_config(text: &str) -> String {
 /// True if text contains a token-shaped secret (for quarantine decisions).
 #[must_use]
 pub fn has_secret(text: &str) -> bool {
-    !text.is_empty() && SECRET_RE.is_match(text)
+    !text.is_empty() && (SECRET_RE.is_match(text) || KEY_TAIL_RE.is_match(text))
 }
 
 /// True if a tool command/input touches a known secret-bearing surface (fail-closed source
@@ -1406,6 +1469,127 @@ mod tests {
             assert!(has_secret(c), "should detect secret in: {c}");
             assert!(!redact(c).contains(c), "should redact: {c}");
         }
+    }
+
+    #[test]
+    fn redacts_the_whole_private_key_block() {
+        let edge = |word: &str, label: &str| format!("-----{word} {label}-----");
+        let block = |label: &str, body: &str| {
+            let (begin, end) = (edge("BEGIN", label), edge("END", label));
+            format!("{begin}\n{body}\n{end}")
+        };
+        let rsa = block("RSA PRIVATE KEY", "made up line one\nmade up line two");
+        let openssh = block("OPENSSH PRIVATE KEY", "made up");
+        let plain = block("PRIVATE KEY", "made up");
+        let certificate = block("CERTIFICATE", "made up");
+        let cut_off = format!("{}\nmade up\nmade", edge("BEGIN", "PRIVATE KEY"));
+        let gone = PLACEHOLDER;
+        let (rsa_begin, rsa_end) = (
+            edge("BEGIN", "RSA PRIVATE KEY"),
+            edge("END", "RSA PRIVATE KEY"),
+        );
+        let (ec_begin, ec_end) = (
+            edge("BEGIN", "EC PRIVATE KEY"),
+            edge("END", "EC PRIVATE KEY"),
+        );
+        let ec = block("EC PRIVATE KEY", "inner");
+        let cases = [
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_end}\nQkJC\n!\nQ0ND\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec}\nQkJC\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{rsa}\nQkJC\n!\nQ0ND\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_begin}\nQkJC\n{rsa_end}\nQ0ND"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec}\n{rsa_end}\nb\n{ec_end}\nc"),
+                format!("a: {gone}{gone}\nc"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{rsa}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_end}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{plain}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a\n{}\nb", block("ED25519 PRIVATE KEY", "made up")),
+                format!("a\n{gone}\nb"),
+            ),
+            (
+                format!("a\n{}\nb", block("ML-DSA-65 PRIVATE KEY", "made up")),
+                format!("a\n{gone}\nb"),
+            ),
+            (
+                format!("log: QUFB+/==\n  QkJC\n{rsa_end}\nb"),
+                format!("log:{gone}\nb"),
+            ),
+            (
+                format!("a\r\n{}\r\nb", rsa.replace('\n', "\r\n")),
+                format!("a\r\n{gone}\r\nb"),
+            ),
+            (
+                format!("before\n{rsa}\nafter é"),
+                format!("before\n{gone}\nafter é"),
+            ),
+            (
+                format!("{openssh}\nbetween\n{plain}\n"),
+                format!("{gone}\nbetween\n{gone}\n"),
+            ),
+            (format!("start\n{cut_off}"), format!("start\n{gone}")),
+            (
+                format!("{certificate}\n{plain}\n{certificate}"),
+                format!("{certificate}\n{gone}\n{certificate}"),
+            ),
+            (
+                format!(r"{}\nafter", plain.replace('\n', r"\n")),
+                format!(r"{gone}\nafter"),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert!(has_secret(&text));
+            assert_eq!(redact(&text), expected);
+            assert_eq!(redact_config(&text), expected);
+            assert_eq!(redact(&expected), expected);
+            assert!(!has_secret(&expected));
+        }
+        assert!(!has_secret(&certificate));
+        assert_eq!(redact(&certificate), certificate);
+        assert_eq!(redact_config(&certificate), certificate);
+    }
+
+    #[test]
+    fn redacting_stays_linear_on_hostile_key_markers() {
+        let end = format!("-----{} PRIVATE KEY-----", "END");
+        let begin = format!("-----{} PRIVATE KEY-----", "BEGIN");
+        let texts = [
+            "word ".repeat(400_000),
+            "-----END ".repeat(200_000),
+            format!("aaaa {end}\n").repeat(40_000),
+            format!("{begin}\n").repeat(60_000),
+        ];
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for text in texts {
+                let _ = redact(&text);
+            }
+            let _ = sent.send(());
+        });
+        assert!(received.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 
     #[test]
