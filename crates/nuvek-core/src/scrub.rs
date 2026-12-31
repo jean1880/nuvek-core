@@ -46,51 +46,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
+#[cfg(test)]
+mod example;
+mod rules;
+
 /// Upper bound on one `gitleaks` scan (30s), treated fail-closed on overrun.
 const GITLEAKS_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PLACEHOLDER: &str = "«REDACTED-SECRET»";
 
-/// Token-shaped secret signatures (known prefixes + PEM + JWT). No lookaround → plain `regex`.
-/// Built via `concat!` — a trailing `\` inside a Rust *raw* string is literal, so the pieces
-/// must join with no continuation characters.
-///
-/// Known ceiling: the unbounded `sk-[A-Za-z0-9]{20,}` branch also matches inside words such as
-/// `disk-<20+ alnum>` (over-redaction, never a leak); a non-letter left boundary is the upgrade
-/// path.
-static SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(ghp_[A-Za-z0-9]{20,}",
-        r"|gh[oprsu]_[A-Za-z0-9]{20,}",
-        // Two branches: the alnum form catches `sk-` glued to a word (`KEY_sk-…`); the URL-safe
-        // form catches LiteLLM-style keys carrying `-`/`_`, and its `\b` keeps hyphenated prose
-        // (`disk-usage-…`) from matching once `-` is in the class.
-        r"|sk-[A-Za-z0-9]{20,}",
-        r"|\bsk-[A-Za-z0-9_\-]{20,}",
-        r"|AIza[0-9A-Za-z_\-]{20,}",
-        r"|AKIA[0-9A-Z]{16}",
-        r"|xox[baprs]-[0-9A-Za-z\-]{10,}",
-        r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-        // A Discord webhook URL is its own credential: anyone holding it can post.
-        r"|discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]{20,}",
-        r"|-----BEGIN (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY-----)",
-    ))
-    .expect("SECRET_RE is a valid compile-time constant")
-});
-
 static KEY_TAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:[A-Za-z0-9+/=\s]|\\[rn])*-----END (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY-----",
+        r"(?:[A-Za-z0-9+/=\s]|\\[rn])*-----END (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY(?: BLOCK)?-----",
     )
     .expect("KEY_TAIL_RE is a valid compile-time constant")
 });
 
 static KEY_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----(BEGIN|END) ((?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*)PRIVATE KEY-----")
+    Regex::new(r"-----(BEGIN|END) ((?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*)PRIVATE KEY(?: BLOCK)?-----")
         .expect("KEY_MARKER_RE is a valid compile-time constant")
 });
 
-/// A BEGIN or END line of a PEM private key.
+/// A BEGIN or END line of a PEM or PGP private key.
 struct KeyMarker<'a> {
     begins: bool,
     label: &'a str,
@@ -770,7 +747,10 @@ pub fn redact(text: &str) -> String {
         return text.to_string();
     }
     let text = redact_key_blocks(text);
-    let text = SECRET_RE.replace_all(&text, PLACEHOLDER);
+    let text = rules::redact(&text);
+    if !text.contains("PRIVATE KEY") {
+        return text.into_owned();
+    }
     KEY_TAIL_RE.replace_all(&text, PLACEHOLDER).into_owned()
 }
 
@@ -857,7 +837,7 @@ pub fn redact_config(text: &str) -> String {
 /// True if text contains a token-shaped secret (for quarantine decisions).
 #[must_use]
 pub fn has_secret(text: &str) -> bool {
-    !text.is_empty() && (SECRET_RE.is_match(text) || KEY_TAIL_RE.is_match(text))
+    !text.is_empty() && (KEY_MARKER_RE.is_match(text) || rules::has_secret(text))
 }
 
 /// True if a tool command/input touches a known secret-bearing surface (fail-closed source
@@ -1451,8 +1431,6 @@ mod tests {
         assert!(has_secret(s));
     }
 
-    // Guards every alternative in SECRET_RE — the concat! seams are where a mangled
-    // continuation (the original bug) silently dropped later branches.
     #[test]
     fn redacts_all_secret_families() {
         // These are fabricated / documented-example fixtures that exist to prove the scrubber
@@ -1481,6 +1459,7 @@ mod tests {
         let rsa = block("RSA PRIVATE KEY", "made up line one\nmade up line two");
         let openssh = block("OPENSSH PRIVATE KEY", "made up");
         let plain = block("PRIVATE KEY", "made up");
+        let pgp = block("PGP PRIVATE KEY BLOCK", "Version: 1\n\nmade up\n=QUFB");
         let certificate = block("CERTIFICATE", "made up");
         let cut_off = format!("{}\nmade up\nmade", edge("BEGIN", "PRIVATE KEY"));
         let gone = PLACEHOLDER;
@@ -1551,6 +1530,7 @@ mod tests {
                 format!("{gone}\nbetween\n{gone}\n"),
             ),
             (format!("start\n{cut_off}"), format!("start\n{gone}")),
+            (format!("a\n{pgp}\nb"), format!("a\n{gone}\nb")),
             (
                 format!("{certificate}\n{plain}\n{certificate}"),
                 format!("{certificate}\n{gone}\n{certificate}"),

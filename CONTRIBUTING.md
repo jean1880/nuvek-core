@@ -78,6 +78,10 @@ It prints how many made-up keys of each kind `redact` and `redact_config` remove
 which ordinary text they changed. It fails when a kind's count falls below the `BASELINE` table in
 `crates/nuvek-core/tests/scrub_score.rs`; raise the table when a count goes up.
 
+Token patterns are entries in `crates/nuvek-core/src/scrub/secret-rules.toml`, whose header
+explains each field. An entry needs no test of its own: every example in the file is tested against
+its entry, alone and inside other text.
+
 - **A bug fix** comes with a test that fails without the fix.
 - **New logic** comes with unit tests beside it.
 - **A change to a secret pattern or surface** comes with tests for what it must catch and for

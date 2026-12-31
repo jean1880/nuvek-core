@@ -1,9 +1,14 @@
 #![cfg(feature = "scrub")]
 
+#[path = "../src/scrub/example.rs"]
+mod example;
+
 use base64::Engine;
 use nuvek_core::scrub::{redact, redact_config};
 use std::collections::HashSet;
 use std::fmt::Write;
+
+const RULES_FILE: &str = include_str!("../src/scrub/secret-rules.toml");
 
 const SEED: u64 = 0x5C0E_2026;
 const INSTANCES: usize = 4;
@@ -22,7 +27,7 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("github ghs", 36, 36),
     ("github ghr", 36, 36),
     ("sk alphanumeric", 36, 36),
-    ("sk url-safe", 32, 32),
+    ("sk url-safe", 36, 36),
     ("google api", 36, 36),
     ("aws access key id", 36, 36),
     ("slack xoxb", 36, 36),
@@ -39,36 +44,36 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("pem encrypted", 36, 36),
     ("pem plain", 36, 36),
     ("pem cut off", 36, 36),
-    ("pgp private key block", 0, 0),
-    ("github fine-grained pat", 0, 8),
-    ("gitlab pat", 0, 8),
-    ("gitlab runner", 0, 8),
-    ("stripe secret", 0, 8),
-    ("stripe restricted", 0, 8),
-    ("stripe webhook secret", 0, 8),
-    ("npm", 0, 8),
-    ("pypi", 0, 8),
-    ("hugging face", 0, 8),
-    ("anthropic", 32, 32),
-    ("sendgrid", 0, 8),
-    ("twilio api key", 0, 8),
-    ("digitalocean pat", 0, 8),
-    ("shopify access token", 0, 8),
-    ("telegram bot", 0, 8),
-    ("age secret key", 0, 8),
-    ("azure client secret", 0, 8),
+    ("pgp private key block", 36, 36),
+    ("github fine-grained pat", 36, 36),
+    ("gitlab pat", 36, 36),
+    ("gitlab runner", 36, 36),
+    ("stripe secret", 36, 36),
+    ("stripe restricted", 36, 36),
+    ("stripe webhook secret", 36, 36),
+    ("npm", 36, 36),
+    ("pypi", 36, 36),
+    ("hugging face", 36, 36),
+    ("anthropic", 36, 36),
+    ("sendgrid", 36, 36),
+    ("twilio api key", 36, 36),
+    ("digitalocean pat", 36, 36),
+    ("shopify access token", 36, 36),
+    ("telegram bot", 36, 36),
+    ("age secret key", 36, 36),
+    ("azure client secret", 36, 36),
     ("azure storage key", 0, 8),
     ("cloudflare api token", 0, 8),
-    ("vault service token", 0, 8),
-    ("docker pat", 0, 8),
-    ("postman", 0, 8),
-    ("atlassian", 0, 8),
-    ("databricks", 0, 8),
-    ("linear", 0, 8),
-    ("slack app token", 0, 8),
-    ("slack webhook", 0, 8),
-    ("grafana service account", 0, 8),
-    ("mailgun", 0, 8),
+    ("vault service token", 36, 36),
+    ("docker pat", 36, 36),
+    ("postman", 36, 36),
+    ("atlassian", 36, 36),
+    ("databricks", 36, 36),
+    ("linear", 36, 36),
+    ("slack app token", 36, 36),
+    ("slack webhook", 36, 36),
+    ("grafana service account", 36, 36),
+    ("mailgun", 36, 36),
 ];
 
 /// A small seeded generator (SplitMix64).
@@ -308,6 +313,28 @@ fn webhook(r: &mut Rng, host: &str) -> Fake {
     key(&prefix, r.url_safe(68))
 }
 
+/// Returns every example of the rules file, by rule, placed in every setting.
+fn rule_examples(seed: u64) -> Vec<(String, Vec<Placed>)> {
+    let file: toml::Table = toml::from_str(RULES_FILE).expect("the rules file is valid");
+    let entries = ["own", "gitleaks"].map(|k| file[k].as_array().expect("a list of entries"));
+    entries
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let name = entry["name"].as_str().expect("a name");
+            let mut r = Rng::new(seed, name);
+            let examples = entry["examples"].as_array().expect("a list of examples");
+            let placed = examples.iter().flat_map(|template| {
+                let template = template.as_str().expect("an example");
+                let made_up = example::fill(template, |alphabet, len| r.pick(alphabet, len));
+                let example::Example { text, secrets } = made_up.expect("a valid example");
+                place(&Fake { text, secrets })
+            });
+            (name.to_string(), placed.collect())
+        })
+        .collect()
+}
+
 /// Returns the settings a key is placed in, as the text before and after it.
 fn settings(k: &str) -> Vec<(String, String)> {
     let multi_line = k.contains('\n');
@@ -440,7 +467,42 @@ fn ordinary(seed: u64) -> Vec<(&'static str, Vec<String>)> {
         let bytes = r.bytes(60);
         format!("<img src=\"data:image/png;base64,{}\">", b64.encode(bytes))
     });
+    let cache_keys = many(&|r| format!("restored cache-key-{} in 2s", r.hex(32)));
+    let regions = many(&|r| format!("s3://logs-{}-us-east-1/{}", r.hex(32), r.hex(40)));
+    let sparse = many(&|r| {
+        let bytes: Vec<u8> = (0..300)
+            .map(|_| if r.draw() % 4 == 0 { r.draw() as u8 } else { 0 })
+            .collect();
+        format!("wasm {}", b64.encode(bytes))
+    });
+    let shouted = many(&|r| format!("SERIAL {}-{}", r.pick(UPPER, 20), r.pick(UPPER, 12)));
     vec![
+        ("cache keys", cache_keys),
+        ("bucket names", regions),
+        ("base64 of sparse binary", sparse),
+        ("serial numbers", shouted),
+        (
+            "near a new prefix",
+            owned(&[
+                "npm_config_registry=https://registry.example.com npm_lifecycle_event=build",
+                "from huggingface_hub import hf_hub_download, hf_raise_for_status",
+                "SELECT s.customer_identifier_reference FROM sales s",
+                "const API-VERSION-HEADER = 'API-KEY-NAME-PLACEHOLDER';",
+                "TASK_LIVE_CONFIGURATION disk_test_configurationvalues risk_live_monitoringservice",
+                "libssl.so.3 xsl.transformation_stylesheet_parameters",
+                concat!("the gl", "ft-extension-for-structural-metadata loader"),
+                "test_sm_pat_parser and sm_pat_header_length",
+                "path=/srv/app/patches/pattern.compiled.matcher",
+                "[192.0.2.10]:2222 ssh-ed25519 key added at 12:34:56:AA",
+                "version v1.0-rc.1 replaces v1.0-beta",
+                "access-production-logs and access-sandbox-metrics dashboards",
+                "https://api.telegram.org/bot<token>/getMe",
+                "export HF_HOME=/data/hf_cache_directory_for_models",
+                "hooks.slack.com/services is the host for incoming webhooks",
+                "ASIAPACIFICREGIONHEADQUARTERS",
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+            ]),
+        ),
         (
             "source code",
             owned(&[
@@ -593,6 +655,22 @@ fn secret_remover_score() {
         }
     }
     let _ = writeln!(report, "{:<28}{tried:>6}{plain:>8}{config:>15}", "total");
+
+    let (mut tried, mut plain, mut config) = (0, 0, 0);
+    for (name, fakes) in rule_examples(SEED) {
+        let (a, b) = score(&fakes);
+        if (a, b) != (fakes.len(), fakes.len()) {
+            failures.push(format!(
+                "rule {name}: redact caught {a} and redact_config {b} of {}",
+                fakes.len()
+            ));
+        }
+        tried += fakes.len();
+        plain += a;
+        config += b;
+    }
+    let label = "examples in the rules file";
+    let _ = writeln!(report, "{label:<28}{tried:>6}{plain:>8}{config:>15}");
 
     let _ = writeln!(report, "\nordinary text changed");
     let _ = writeln!(
