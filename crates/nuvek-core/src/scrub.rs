@@ -35,7 +35,6 @@
 use crate::util::command_output_timeout;
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -54,6 +53,8 @@ mod rules;
 const GITLEAKS_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PLACEHOLDER: &str = "«REDACTED-SECRET»";
+const PRIVATE_KEY: &str = "private-key";
+const UNREADABLE: &str = "unreadable-rules";
 
 static KEY_TAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -74,8 +75,11 @@ struct KeyMarker<'a> {
     span: std::ops::Range<usize>,
 }
 
-/// Replaces each PEM private key until every label it opened is closed, or else to the end of the text.
-fn redact_key_blocks(text: &str) -> Cow<'_, str> {
+/// Where a secret lies in a text, and its kind.
+type Found = (std::ops::Range<usize>, &'static str);
+
+/// Returns each PEM private key, until every label it opened is closed or else to the end of the text.
+fn key_blocks(text: &str) -> Vec<Found> {
     let markers: Vec<KeyMarker> = KEY_MARKER_RE
         .captures_iter(text)
         .filter_map(|found| {
@@ -86,14 +90,13 @@ fn redact_key_blocks(text: &str) -> Cow<'_, str> {
             })
         })
         .collect();
-    let mut out = String::new();
-    let mut copied = 0;
+    let mut blocks = Vec::new();
+    let mut start = 0;
     let mut unclosed: HashMap<&str, usize> = HashMap::new();
     for marker in &markers {
         if marker.begins {
             if unclosed.is_empty() {
-                out.push_str(&text[copied..marker.span.start]);
-                out.push_str(PLACEHOLDER);
+                start = marker.span.start;
             }
             *unclosed.entry(marker.label).or_default() += 1;
         } else if let Some(count) = unclosed.get_mut(marker.label) {
@@ -102,17 +105,64 @@ fn redact_key_blocks(text: &str) -> Cow<'_, str> {
                 unclosed.remove(marker.label);
             }
             if unclosed.is_empty() {
-                copied = marker.span.end;
+                blocks.push((start..marker.span.end, PRIVATE_KEY));
             }
         }
     }
-    if out.is_empty() {
-        return Cow::Borrowed(text);
+    if !unclosed.is_empty() {
+        blocks.push((start..text.len(), PRIVATE_KEY));
     }
-    if unclosed.is_empty() {
-        out.push_str(&text[copied..]);
+    blocks
+}
+
+/// Adds to `found` what `find` finds in each stretch of text between the secrets already in it.
+fn add_between(
+    text: &str,
+    found: &mut Vec<Found>,
+    find: impl Fn(&str) -> Result<Vec<Found>, rules::Malformed>,
+) -> Result<(), rules::Malformed> {
+    let mut more = Vec::new();
+    let mut from = 0;
+    let ends = found.iter().map(|(span, _)| span.clone());
+    for known in ends.chain(std::iter::once(text.len()..text.len())) {
+        let new = find(&text[from..known.start])?;
+        more.extend(
+            new.into_iter()
+                .map(|(span, kind)| (from + span.start..from + span.end, kind)),
+        );
+        from = known.end;
     }
-    Cow::Owned(out)
+    if !more.is_empty() {
+        found.append(&mut more);
+        found.sort_by_key(|(span, _)| span.start);
+    }
+    Ok(())
+}
+
+/// Returns every token-shaped secret in the text, in order and without overlaps.
+fn secrets(text: &str) -> Result<Vec<Found>, rules::Malformed> {
+    let mut found = key_blocks(text);
+    add_between(text, &mut found, rules::secrets)?;
+    if text.contains("PRIVATE KEY") {
+        add_between(text, &mut found, |part| {
+            let tails = KEY_TAIL_RE.find_iter(part);
+            Ok(tails.map(|tail| (tail.range(), PRIVATE_KEY)).collect())
+        })?;
+    }
+    Ok(found)
+}
+
+/// Puts what `replace` returns for its kind in the place of each secret.
+fn replace_found(text: &str, found: &[Found], mut replace: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (span, kind) in found {
+        out.push_str(&text[copied..span.start]);
+        out.push_str(&replace(kind));
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// Secret-bearing SURFACES: matches the path/operation that handles secrets (not the value).
@@ -743,15 +793,19 @@ fn push_literal(body: &mut String, literal: &str) {
 /// Replace any token-shaped secret with a placeholder. Idempotent, never raises.
 #[must_use]
 pub fn redact(text: &str) -> String {
+    redact_with(text, |_| PLACEHOLDER.to_string())
+}
+
+/// Replaces any token-shaped secret with what `replace` returns for its kind, such as `github-token` or `private-key`.
+#[must_use]
+pub fn redact_with(text: &str, mut replace: impl FnMut(&str) -> String) -> String {
     if text.is_empty() {
         return text.to_string();
     }
-    let text = redact_key_blocks(text);
-    let text = rules::redact(&text);
-    if !text.contains("PRIVATE KEY") {
-        return text.into_owned();
+    match secrets(text) {
+        Ok(found) => replace_found(text, &found, replace),
+        Err(rules::Malformed) => replace(UNREADABLE),
     }
-    KEY_TAIL_RE.replace_all(&text, PLACEHOLDER).into_owned()
 }
 
 /// Configuration-shaped secrets that carry no token prefix, so [`redact`] cannot see them: a value
@@ -1447,6 +1501,55 @@ mod tests {
             assert!(has_secret(c), "should detect secret in: {c}");
             assert!(!redact(c).contains(c), "should redact: {c}");
         }
+    }
+
+    #[test]
+    fn redact_with_names_and_counts_each_kind() {
+        let edge = |word: &str| format!("-----{word} PRIVATE KEY-----");
+        let (begin, end) = (edge("BEGIN"), edge("END"));
+        let aws = format!("AK{}{}", "IA", "A".repeat(16));
+        let github = format!("gh{}{}", "p_", "a".repeat(36));
+        let anthropic = format!("sk-{}-api03-{}", "ant", "a".repeat(95));
+        let text = format!("{begin}\nQUFB\n{end} {aws} {github} {aws} {anthropic} QUFB\n{end} é");
+        let mut kinds = Vec::new();
+        let out = redact_with(&text, |kind| {
+            kinds.push(kind.to_string());
+            format!("[{kind}]")
+        });
+        assert_eq!(
+            out,
+            "[private-key] [aws-access-key-id] [github-token] [aws-access-key-id] \
+             [anthropic-key][private-key] é"
+        );
+        assert_eq!(
+            kinds,
+            [
+                "private-key",
+                "aws-access-key-id",
+                "github-token",
+                "aws-access-key-id",
+                "anthropic-key",
+                "private-key"
+            ]
+        );
+        let block = format!("{begin}\nQUFB\n{end}");
+        let sk = format!("s{}{}", "k-", "a".repeat(20));
+        for (text, left) in [
+            (format!("{begin}\nQUFB"), ""),
+            (aws, ""),
+            (format!("{block}{sk}"), ""),
+            (format!("x{block}{sk}"), "x"),
+        ] {
+            assert_eq!(redact_with(&text, |_| String::new()), left);
+            let named = redact_with(&text, |_| "x".to_string());
+            assert!(named.chars().all(|c| c == 'x'), "{named}");
+        }
+        let mut calls = 0;
+        let echoed = redact_with(&github, |_| {
+            calls += 1;
+            end.clone()
+        });
+        assert_eq!((echoed, calls), (end, 1));
     }
 
     #[test]
