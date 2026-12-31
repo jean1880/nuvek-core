@@ -6,9 +6,27 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- *(scrub)* `redact` and `has_secret` recognise the tokens of about 80 more services, among them
+  GitLab, Stripe, npm, PyPI, Hugging Face, SendGrid, Twilio, Vault, Azure and Telegram. The
+  patterns are entries in `src/scrub/secret-rules.toml`, most of them adapted from the default
+  rules of [gitleaks](https://github.com/gitleaks/gitleaks) (MIT, see `LICENSE-gitleaks`)
+- *(scrub)* redact PGP private key blocks
+
+### Changed
+
+- *(scrub)* whatever runs on from a token without a break is masked with it, such as a second token
+  or the rest of a URL
+- *(scrub)* if a pattern entry is malformed, text it could apply to is withheld whole and
+  `has_secret` answers `true`
+
 ### Fixed
 
 - *(scrub)* redact a whole PEM private key, not only its first line
+- *(scrub)* redact JSON web tokens whose second part is short, or empty as in encrypted ones
+- *(scrub)* catch an `sk-` key with hyphens that touches a letter of another alphabet
+- *(scrub)* leave words such as `disk-` and `kiosk-` alone when a long name follows
 
 ## [1.1.1](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.1.0...nuvek-core-v1.1.1) - 2026-12-06
 
