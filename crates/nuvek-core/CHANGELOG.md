@@ -6,6 +6,10 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- *(scrub)* redact a whole PEM private key, not only its first line
+
 ## [1.1.1](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.1.0...nuvek-core-v1.1.1) - 2026-12-06
 
 ### Fixed
