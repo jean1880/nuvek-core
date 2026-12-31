@@ -1,7 +1,6 @@
-use super::PLACEHOLDER;
+use super::Found;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
@@ -77,7 +76,7 @@ impl Entry {
 }
 
 /// Says that a rule's pattern does not compile, so its secrets cannot be told apart.
-struct Malformed;
+pub(super) struct Malformed;
 
 /// A kind of secret, whose patterns are compiled the first time they are needed.
 struct Rule {
@@ -241,8 +240,8 @@ impl RuleSet {
             .filter_map(|(rule, present)| present.then_some(rule))
     }
 
-    /// Returns where every secret lies, in order and merged.
-    fn secrets(&self, text: &str) -> Result<Vec<Range<usize>>, Malformed> {
+    /// Returns where every secret lies and the name of its rule, in order and merged.
+    fn secrets(&'static self, text: &str) -> Result<Vec<Found>, Malformed> {
         let mut found = Vec::new();
         for rule in self.candidates(text) {
             let Some(regex) = rule.regex_for(text)? else {
@@ -257,37 +256,18 @@ impl RuleSet {
                     }
                     span.end = run_end;
                 }
-                found.push(span);
+                found.push((span, rule.name.as_str()));
             }
         }
-        found.sort_unstable_by_key(|span| span.start);
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
-        for span in found {
+        found.sort_by_key(|(span, _)| span.start);
+        let mut merged: Vec<Found> = Vec::with_capacity(found.len());
+        for (span, name) in found {
             match merged.last_mut() {
-                Some(last) if span.start < last.end => last.end = last.end.max(span.end),
-                _ => merged.push(span),
+                Some((last, _)) if span.start < last.end => last.end = last.end.max(span.end),
+                _ => merged.push((span, name)),
             }
         }
         Ok(merged)
-    }
-
-    /// Replaces every secret, or the whole text when a rule is malformed.
-    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let Ok(secrets) = self.secrets(text) else {
-            return Cow::Borrowed(PLACEHOLDER);
-        };
-        if secrets.is_empty() {
-            return Cow::Borrowed(text);
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut copied = 0;
-        for span in secrets {
-            out.push_str(&text[copied..span.start]);
-            out.push_str(PLACEHOLDER);
-            copied = span.end;
-        }
-        out.push_str(&text[copied..]);
-        Cow::Owned(out)
     }
 
     /// True when the text holds a secret, or a rule that could tell is malformed.
@@ -299,12 +279,9 @@ impl RuleSet {
     }
 }
 
-/// Replaces every secret the rules find, or the whole text when the rules cannot be read.
-pub(super) fn redact(text: &str) -> Cow<'_, str> {
-    match RULES.as_ref() {
-        Some(rules) => rules.redact(text),
-        None => Cow::Borrowed(PLACEHOLDER),
-    }
+/// Returns every secret the rules find, in order and merged.
+pub(super) fn secrets(text: &str) -> Result<Vec<Found>, Malformed> {
+    RULES.as_ref().ok_or(Malformed)?.secrets(text)
 }
 
 /// True when the rules find a secret, or cannot be read.
@@ -315,7 +292,16 @@ pub(super) fn has_secret(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::example::{fill, Example};
+    use super::super::{redact, replace_found, PLACEHOLDER};
     use super::*;
+
+    /// Masks a text by the given rules.
+    fn masked(rules: &'static RuleSet, text: &str) -> String {
+        let found = rules.secrets(text);
+        found.map_or(PLACEHOLDER.to_string(), |found| {
+            replace_found(text, &found, |_| PLACEHOLDER.to_string())
+        })
+    }
 
     /// Returns every entry of the shipped rules file.
     fn shipped() -> Vec<Entry> {
@@ -336,6 +322,11 @@ mod tests {
             (0..length).map(|_| next()).collect()
         })
         .unwrap()
+    }
+
+    /// Reads a rules file and keeps it for as long as the tests run.
+    fn kept(file: &str) -> &'static RuleSet {
+        Box::leak(Box::new(RuleSet::parse(file).unwrap()))
     }
 
     /// Returns a rules file holding one entry with the given body.
@@ -408,7 +399,7 @@ mod tests {
                         entry.name
                     );
                 }
-                let twice = redact(&format!("{key} {key}")).into_owned();
+                let twice = redact(&format!("{key} {key}"));
                 assert_eq!(
                     twice,
                     format!("{PLACEHOLDER} {PLACEHOLDER}"),
@@ -454,8 +445,8 @@ mod tests {
     fn a_malformed_entry_is_named_and_withholds_the_text() {
         let good =
             "name = 'made-up'\nkeywords = ['mk_']\npattern = 'mk_[a-z]{4}'\nexamples = ['mk_abcd']";
-        let rules = RuleSet::parse(&file_with(good)).unwrap();
-        assert_eq!(rules.redact("a mk_abcd b"), format!("a {PLACEHOLDER} b"));
+        let rules = kept(&file_with(good));
+        assert_eq!(masked(rules, "a mk_abcd b"), format!("a {PLACEHOLDER} b"));
         for (from, to) in [
             ("pattern", "patern"),
             ("['mk_']", "[]"),
@@ -471,12 +462,12 @@ mod tests {
         }
         for pattern in ["mk_[a-z", "mk_([a-z])", "(?:mk_)*", r"mk_(?=a)"] {
             let entry = good.replace("mk_[a-z]{4}", pattern);
-            let rules = RuleSet::parse(&file_with(&entry)).unwrap();
+            let rules = kept(&file_with(&entry));
             let error = rules.rules[0].compile_bare().unwrap_err();
             assert!(error.contains("made-up"), "{pattern}: {error}");
             assert!(rules.has_secret("a mk_abcd b"));
-            assert_eq!(rules.redact("a mk_abcd b"), PLACEHOLDER);
-            assert_eq!(rules.redact("no keyword"), "no keyword");
+            assert_eq!(masked(rules, "a mk_abcd b"), PLACEHOLDER);
+            assert_eq!(masked(rules, "no keyword"), "no keyword");
         }
         assert!(RuleSet::parse("[[gitleaks]]\nname = ").is_err());
     }
@@ -491,9 +482,9 @@ mod tests {
             entry("inner", "mk_[a-z]{4}"),
             entry("outer", "[0-9]{4}mk_[a-z]{4}[0-9]+")
         );
-        let rules = RuleSet::parse(&file).unwrap();
+        let rules = kept(&file);
         assert_eq!(
-            rules.redact("é 1234mk_abcd99 é"),
+            masked(rules, "é 1234mk_abcd99 é"),
             format!("é {PLACEHOLDER} é")
         );
     }

@@ -12,6 +12,8 @@ All notable changes to `nuvek-core` are documented here. The format is based on
   GitLab, Stripe, npm, PyPI, Hugging Face, SendGrid, Twilio, Vault, Azure and Telegram. The
   patterns are entries in `src/scrub/secret-rules.toml`, most of them adapted from the default
   rules of [gitleaks](https://github.com/gitleaks/gitleaks) (MIT, see `LICENSE-gitleaks`)
+- *(scrub)* `redact_with` replaces each secret with text of the caller's choice for its kind, so a caller
+  can name and count what was removed
 - *(scrub)* redact PGP private key blocks
 
 ### Changed
