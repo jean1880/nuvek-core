@@ -6,6 +6,8 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.1.1...nuvek-core-v1.2.0) - 2026-12-30
+
 ### Added
 
 - *(scrub)* `redact` and `has_secret` recognise the tokens of about 80 more services, among them
