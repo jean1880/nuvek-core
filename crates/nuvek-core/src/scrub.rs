@@ -35,7 +35,7 @@
 use crate::util::command_output_timeout;
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -45,37 +45,125 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
+#[cfg(test)]
+mod example;
+mod rules;
+
 /// Upper bound on one `gitleaks` scan (30s), treated fail-closed on overrun.
 const GITLEAKS_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PLACEHOLDER: &str = "«REDACTED-SECRET»";
+const PRIVATE_KEY: &str = "private-key";
+const UNREADABLE: &str = "unreadable-rules";
 
-/// Token-shaped secret signatures (known prefixes + PEM + JWT). No lookaround → plain `regex`.
-/// Built via `concat!` — a trailing `\` inside a Rust *raw* string is literal, so the pieces
-/// must join with no continuation characters.
-///
-/// Known ceiling: the unbounded `sk-[A-Za-z0-9]{20,}` branch also matches inside words such as
-/// `disk-<20+ alnum>` (over-redaction, never a leak); a non-letter left boundary is the upgrade
-/// path.
-static SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(ghp_[A-Za-z0-9]{20,}",
-        r"|gh[oprsu]_[A-Za-z0-9]{20,}",
-        // Two branches: the alnum form catches `sk-` glued to a word (`KEY_sk-…`); the URL-safe
-        // form catches LiteLLM-style keys carrying `-`/`_`, and its `\b` keeps hyphenated prose
-        // (`disk-usage-…`) from matching once `-` is in the class.
-        r"|sk-[A-Za-z0-9]{20,}",
-        r"|\bsk-[A-Za-z0-9_\-]{20,}",
-        r"|AIza[0-9A-Za-z_\-]{20,}",
-        r"|AKIA[0-9A-Z]{16}",
-        r"|xox[baprs]-[0-9A-Za-z\-]{10,}",
-        r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-        // A Discord webhook URL is its own credential: anyone holding it can post.
-        r"|discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]{20,}",
-        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
-    ))
-    .expect("SECRET_RE is a valid compile-time constant")
+static KEY_TAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:[A-Za-z0-9+/=\s]|\\[rn])*-----END (?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*PRIVATE KEY(?: BLOCK)?-----",
+    )
+    .expect("KEY_TAIL_RE is a valid compile-time constant")
 });
+
+static KEY_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----(BEGIN|END) ((?:[A-Z0-9]+(?:-[A-Z0-9]+)* )*)PRIVATE KEY(?: BLOCK)?-----")
+        .expect("KEY_MARKER_RE is a valid compile-time constant")
+});
+
+/// A BEGIN or END line of a PEM or PGP private key.
+struct KeyMarker<'a> {
+    begins: bool,
+    label: &'a str,
+    span: std::ops::Range<usize>,
+}
+
+/// Where a secret lies in a text, and its kind.
+type Found = (std::ops::Range<usize>, &'static str);
+
+/// Returns each PEM private key, until every label it opened is closed or else to the end of the text.
+fn key_blocks(text: &str) -> Vec<Found> {
+    let markers: Vec<KeyMarker> = KEY_MARKER_RE
+        .captures_iter(text)
+        .filter_map(|found| {
+            Some(KeyMarker {
+                begins: found.get(1)?.as_str() == "BEGIN",
+                label: found.get(2)?.as_str(),
+                span: found.get(0)?.range(),
+            })
+        })
+        .collect();
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    let mut unclosed: HashMap<&str, usize> = HashMap::new();
+    for marker in &markers {
+        if marker.begins {
+            if unclosed.is_empty() {
+                start = marker.span.start;
+            }
+            *unclosed.entry(marker.label).or_default() += 1;
+        } else if let Some(count) = unclosed.get_mut(marker.label) {
+            *count -= 1;
+            if *count == 0 {
+                unclosed.remove(marker.label);
+            }
+            if unclosed.is_empty() {
+                blocks.push((start..marker.span.end, PRIVATE_KEY));
+            }
+        }
+    }
+    if !unclosed.is_empty() {
+        blocks.push((start..text.len(), PRIVATE_KEY));
+    }
+    blocks
+}
+
+/// Adds to `found` what `find` finds in each stretch of text between the secrets already in it.
+fn add_between(
+    text: &str,
+    found: &mut Vec<Found>,
+    find: impl Fn(&str) -> Result<Vec<Found>, rules::Malformed>,
+) -> Result<(), rules::Malformed> {
+    let mut more = Vec::new();
+    let mut from = 0;
+    let ends = found.iter().map(|(span, _)| span.clone());
+    for known in ends.chain(std::iter::once(text.len()..text.len())) {
+        let new = find(&text[from..known.start])?;
+        more.extend(
+            new.into_iter()
+                .map(|(span, kind)| (from + span.start..from + span.end, kind)),
+        );
+        from = known.end;
+    }
+    if !more.is_empty() {
+        found.append(&mut more);
+        found.sort_by_key(|(span, _)| span.start);
+    }
+    Ok(())
+}
+
+/// Returns every token-shaped secret in the text, in order and without overlaps.
+fn secrets(text: &str) -> Result<Vec<Found>, rules::Malformed> {
+    let mut found = key_blocks(text);
+    add_between(text, &mut found, rules::secrets)?;
+    if text.contains("PRIVATE KEY") {
+        add_between(text, &mut found, |part| {
+            let tails = KEY_TAIL_RE.find_iter(part);
+            Ok(tails.map(|tail| (tail.range(), PRIVATE_KEY)).collect())
+        })?;
+    }
+    Ok(found)
+}
+
+/// Puts what `replace` returns for its kind in the place of each secret.
+fn replace_found(text: &str, found: &[Found], mut replace: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (span, kind) in found {
+        out.push_str(&text[copied..span.start]);
+        out.push_str(&replace(kind));
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
 
 /// Secret-bearing SURFACES: matches the path/operation that handles secrets (not the value).
 /// Uses lookaround → `fancy-regex`.
@@ -705,10 +793,19 @@ fn push_literal(body: &mut String, literal: &str) {
 /// Replace any token-shaped secret with a placeholder. Idempotent, never raises.
 #[must_use]
 pub fn redact(text: &str) -> String {
+    redact_with(text, |_| PLACEHOLDER.to_string())
+}
+
+/// Replaces any token-shaped secret with what `replace` returns for its kind, such as `github-token` or `private-key`.
+#[must_use]
+pub fn redact_with(text: &str, mut replace: impl FnMut(&str) -> String) -> String {
     if text.is_empty() {
         return text.to_string();
     }
-    SECRET_RE.replace_all(text, PLACEHOLDER).into_owned()
+    match secrets(text) {
+        Ok(found) => replace_found(text, &found, replace),
+        Err(rules::Malformed) => replace(UNREADABLE),
+    }
 }
 
 /// Configuration-shaped secrets that carry no token prefix, so [`redact`] cannot see them: a value
@@ -794,7 +891,7 @@ pub fn redact_config(text: &str) -> String {
 /// True if text contains a token-shaped secret (for quarantine decisions).
 #[must_use]
 pub fn has_secret(text: &str) -> bool {
-    !text.is_empty() && SECRET_RE.is_match(text)
+    !text.is_empty() && (KEY_MARKER_RE.is_match(text) || rules::has_secret(text))
 }
 
 /// True if a tool command/input touches a known secret-bearing surface (fail-closed source
@@ -1388,8 +1485,6 @@ mod tests {
         assert!(has_secret(s));
     }
 
-    // Guards every alternative in SECRET_RE — the concat! seams are where a mangled
-    // continuation (the original bug) silently dropped later branches.
     #[test]
     fn redacts_all_secret_families() {
         // These are fabricated / documented-example fixtures that exist to prove the scrubber
@@ -1406,6 +1501,178 @@ mod tests {
             assert!(has_secret(c), "should detect secret in: {c}");
             assert!(!redact(c).contains(c), "should redact: {c}");
         }
+    }
+
+    #[test]
+    fn redact_with_names_and_counts_each_kind() {
+        let edge = |word: &str| format!("-----{word} PRIVATE KEY-----");
+        let (begin, end) = (edge("BEGIN"), edge("END"));
+        let aws = format!("AK{}{}", "IA", "A".repeat(16));
+        let github = format!("gh{}{}", "p_", "a".repeat(36));
+        let anthropic = format!("sk-{}-api03-{}", "ant", "a".repeat(95));
+        let text = format!("{begin}\nQUFB\n{end} {aws} {github} {aws} {anthropic} QUFB\n{end} é");
+        let mut kinds = Vec::new();
+        let out = redact_with(&text, |kind| {
+            kinds.push(kind.to_string());
+            format!("[{kind}]")
+        });
+        assert_eq!(
+            out,
+            "[private-key] [aws-access-key-id] [github-token] [aws-access-key-id] \
+             [anthropic-key][private-key] é"
+        );
+        assert_eq!(
+            kinds,
+            [
+                "private-key",
+                "aws-access-key-id",
+                "github-token",
+                "aws-access-key-id",
+                "anthropic-key",
+                "private-key"
+            ]
+        );
+        let block = format!("{begin}\nQUFB\n{end}");
+        let sk = format!("s{}{}", "k-", "a".repeat(20));
+        for (text, left) in [
+            (format!("{begin}\nQUFB"), ""),
+            (aws, ""),
+            (format!("{block}{sk}"), ""),
+            (format!("x{block}{sk}"), "x"),
+        ] {
+            assert_eq!(redact_with(&text, |_| String::new()), left);
+            let named = redact_with(&text, |_| "x".to_string());
+            assert!(named.chars().all(|c| c == 'x'), "{named}");
+        }
+        let mut calls = 0;
+        let echoed = redact_with(&github, |_| {
+            calls += 1;
+            end.clone()
+        });
+        assert_eq!((echoed, calls), (end, 1));
+    }
+
+    #[test]
+    fn redacts_the_whole_private_key_block() {
+        let edge = |word: &str, label: &str| format!("-----{word} {label}-----");
+        let block = |label: &str, body: &str| {
+            let (begin, end) = (edge("BEGIN", label), edge("END", label));
+            format!("{begin}\n{body}\n{end}")
+        };
+        let rsa = block("RSA PRIVATE KEY", "made up line one\nmade up line two");
+        let openssh = block("OPENSSH PRIVATE KEY", "made up");
+        let plain = block("PRIVATE KEY", "made up");
+        let pgp = block("PGP PRIVATE KEY BLOCK", "Version: 1\n\nmade up\n=QUFB");
+        let certificate = block("CERTIFICATE", "made up");
+        let cut_off = format!("{}\nmade up\nmade", edge("BEGIN", "PRIVATE KEY"));
+        let gone = PLACEHOLDER;
+        let (rsa_begin, rsa_end) = (
+            edge("BEGIN", "RSA PRIVATE KEY"),
+            edge("END", "RSA PRIVATE KEY"),
+        );
+        let (ec_begin, ec_end) = (
+            edge("BEGIN", "EC PRIVATE KEY"),
+            edge("END", "EC PRIVATE KEY"),
+        );
+        let ec = block("EC PRIVATE KEY", "inner");
+        let cases = [
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_end}\nQkJC\n!\nQ0ND\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec}\nQkJC\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{rsa}\nQkJC\n!\nQ0ND\n{rsa_end}\nb"),
+                format!("a: {gone}\nb"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_begin}\nQkJC\n{rsa_end}\nQ0ND"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec}\n{rsa_end}\nb\n{ec_end}\nc"),
+                format!("a: {gone}{gone}\nc"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{rsa}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{ec_end}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a: {rsa_begin}\nQUFB\n{plain}\nQkJC"),
+                format!("a: {gone}"),
+            ),
+            (
+                format!("a\n{}\nb", block("ED25519 PRIVATE KEY", "made up")),
+                format!("a\n{gone}\nb"),
+            ),
+            (
+                format!("a\n{}\nb", block("ML-DSA-65 PRIVATE KEY", "made up")),
+                format!("a\n{gone}\nb"),
+            ),
+            (
+                format!("log: QUFB+/==\n  QkJC\n{rsa_end}\nb"),
+                format!("log:{gone}\nb"),
+            ),
+            (
+                format!("a\r\n{}\r\nb", rsa.replace('\n', "\r\n")),
+                format!("a\r\n{gone}\r\nb"),
+            ),
+            (
+                format!("before\n{rsa}\nafter é"),
+                format!("before\n{gone}\nafter é"),
+            ),
+            (
+                format!("{openssh}\nbetween\n{plain}\n"),
+                format!("{gone}\nbetween\n{gone}\n"),
+            ),
+            (format!("start\n{cut_off}"), format!("start\n{gone}")),
+            (format!("a\n{pgp}\nb"), format!("a\n{gone}\nb")),
+            (
+                format!("{certificate}\n{plain}\n{certificate}"),
+                format!("{certificate}\n{gone}\n{certificate}"),
+            ),
+            (
+                format!(r"{}\nafter", plain.replace('\n', r"\n")),
+                format!(r"{gone}\nafter"),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert!(has_secret(&text));
+            assert_eq!(redact(&text), expected);
+            assert_eq!(redact_config(&text), expected);
+            assert_eq!(redact(&expected), expected);
+            assert!(!has_secret(&expected));
+        }
+        assert!(!has_secret(&certificate));
+        assert_eq!(redact(&certificate), certificate);
+        assert_eq!(redact_config(&certificate), certificate);
+    }
+
+    #[test]
+    fn redacting_stays_linear_on_hostile_key_markers() {
+        let end = format!("-----{} PRIVATE KEY-----", "END");
+        let begin = format!("-----{} PRIVATE KEY-----", "BEGIN");
+        let texts = [
+            "word ".repeat(400_000),
+            "-----END ".repeat(200_000),
+            format!("aaaa {end}\n").repeat(40_000),
+            format!("{begin}\n").repeat(60_000),
+        ];
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for text in texts {
+                let _ = redact(&text);
+            }
+            let _ = sent.send(());
+        });
+        assert!(received.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 
     #[test]

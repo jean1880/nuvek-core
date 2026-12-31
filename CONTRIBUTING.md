@@ -67,6 +67,21 @@ cargo deny check licenses bans sources
 
 Tests that need a live ChromaDB, Neo4j or Ollama are skipped unless `NUVEK_LIVE_TESTS=1`.
 
+To see how a change to a secret pattern moves the secret remover's score, run this before and
+after it:
+
+```bash
+cargo test -p nuvek-core --test scrub_score -- --nocapture
+```
+
+It prints how many made-up keys of each kind `redact` and `redact_config` removed completely, and
+which ordinary text they changed. It fails when a kind's count falls below the `BASELINE` table in
+`crates/nuvek-core/tests/scrub_score.rs`; raise the table when a count goes up.
+
+Token patterns are entries in `crates/nuvek-core/src/scrub/secret-rules.toml`, whose header
+explains each field. An entry needs no test of its own: every example in the file is tested against
+its entry, alone and inside other text.
+
 - **A bug fix** comes with a test that fails without the fix.
 - **New logic** comes with unit tests beside it.
 - **A change to a secret pattern or surface** comes with tests for what it must catch and for

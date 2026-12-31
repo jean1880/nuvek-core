@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nuvek-core"
 readme = "README.md"
 keywords = ["secrets", "redaction", "ssh", "journald", "prometheus"]
 categories = ["development-tools", "config", "os::unix-apis"]
-include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+include = ["src/**/*.rs", "src/**/*.toml", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE", "LICENSE-gitleaks"]
 description = "Portable mechanism for small operational tools: environment primitives, a hardened SSH runner, secret scrubbing with a configurable secret-surface contract, a journald audit logger, Prometheus textfile telemetry and a bounded git runner. Names no host, path or deployment."
 
 # Everything a consumer might not want is optional. A crate that only redacts secrets should not
