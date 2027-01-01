@@ -561,7 +561,13 @@ fn ordinary(seed: u64) -> Vec<(&'static str, Vec<String>)> {
     let regions = many(&|r| format!("s3://logs-{}-us-east-1/{}", r.hex(32), r.hex(40)));
     let sparse = many(&|r| {
         let bytes: Vec<u8> = (0..300)
-            .map(|_| if r.draw() % 4 == 0 { r.draw() as u8 } else { 0 })
+            .map(|_| {
+                if r.draw().is_multiple_of(4) {
+                    r.draw() as u8
+                } else {
+                    0
+                }
+            })
             .collect();
         format!("wasm {}", b64.encode(bytes))
     });

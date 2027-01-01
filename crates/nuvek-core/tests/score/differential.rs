@@ -249,7 +249,7 @@ fn soup(r: &mut Rng, fakes: &[Fake]) -> (String, Vec<String>) {
                 );
                 text.push_str(edge);
             }
-            _ => text.push_str(one(r, PIECES)),
+            _ => text.push_str(one::<&str>(r, PIECES)),
         }
     }
     (text, secrets)
@@ -286,11 +286,11 @@ fn json_soup(
             let values: Vec<_> = (0..r.draw() % 4)
                 .map(|_| json_soup(r, fakes, secrets, depth - 1))
                 .collect();
-            if kind % 2 == 0 {
+            if kind.is_multiple_of(2) {
                 return values.into();
             }
             let named = values.into_iter().map(|value| {
-                let name = if r.draw() % 6 == 0 {
+                let name = if r.draw().is_multiple_of(6) {
                     let (name, more) = soup(r, fakes);
                     secrets.extend(more);
                     name
