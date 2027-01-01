@@ -18,6 +18,7 @@ homepage = "https://github.com/jean1880/nuvek-core"
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+webpki-root-certs = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: Value::Object keeps insertion order instead of sorting keys, so a rewritten
 # JSON document diffs only where it changed.
