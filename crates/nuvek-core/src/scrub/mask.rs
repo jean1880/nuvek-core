@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,7 +11,8 @@ use pem::{Pem, PEM_MASK};
 const SHORT_TOKEN_CHARS: usize = 12;
 const MIN_JWT_BYTES: usize = 20;
 
-const AUTH_SCHEMES: &[&str] = &["Bearer", "Basic", "Token"];
+const LINE_ENDS: [char; 2] = ['\n', '\r'];
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token"];
 
 const SENSITIVE_NAME_PARTS: &[&str] = &[
     "KEY",
@@ -33,15 +35,20 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
 }
 
-/// Returns `****` plus the last four characters, the masking convention.
+/// Returns `****` plus the last four characters, or only `****` for a short secret.
 fn mask(secret: &str) -> String {
-    let tail: Vec<char> = secret.chars().rev().take(4).collect();
-    format!("****{}", tail.into_iter().rev().collect::<String>())
+    let mut tail = secret.char_indices().rev();
+    let last_four = tail.nth(3).map_or(secret.len(), |(at, _)| at);
+    match tail.nth(MIN_SECRET_CHARS - 5) {
+        Some(_) => format!("****{}", &secret[last_four..]),
+        None => "****".to_owned(),
+    }
 }
 
 /// Says that a token prefix is empty or has a character other than an ASCII letter, digit, `_` or `-`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a token prefix must be made of ASCII letters, digits, `_` and `-`")]
+#[non_exhaustive]
 pub struct InvalidPrefix;
 
 /// The secrets to look for: the built-in ones, and tokens that only the caller knows.
@@ -71,11 +78,10 @@ impl Rules {
         let mut without_pem = pem.pass(text);
         without_pem.push_str(&pem.finish());
         let mut out = String::with_capacity(without_pem.len());
-        for (i, line) in without_pem.split('\n').enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(&redact_line(self, line).0);
+        for line in without_pem.split_inclusive(LINE_ENDS) {
+            let text = line.trim_end_matches(LINE_ENDS);
+            out.push_str(&redact_line(self, text).0);
+            out.push_str(&line[text.len()..]);
         }
         out
     }
@@ -83,8 +89,9 @@ impl Rules {
     /// Masks a value whole when its key names a secret, and otherwise every secret in it.
     #[must_use]
     pub fn redact_keyed(&self, key: &str, value: &str) -> String {
-        if is_sensitive_name(key) && value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value)
-        {
+        let secret = is_sensitive_name(key)
+            && (is_secret_name(key) || value.chars().count() >= MIN_SECRET_CHARS);
+        if secret && !value.is_empty() && !is_masked(value) {
             mask(value)
         } else {
             self.redact(value)
@@ -94,12 +101,7 @@ impl Rules {
     /// Masks a value shown for review, leaving plain words under a `key` or `token` name readable.
     #[must_use]
     pub fn redact_keyed_shown(&self, key: &str, value: &str) -> String {
-        let upper = key.to_ascii_uppercase();
-        let strong = SENSITIVE_NAME_PARTS
-            .iter()
-            .filter(|part| !matches!(**part, "KEY" | "TOKEN"))
-            .any(|part| upper.contains(part));
-        if is_sensitive_name(key) && !strong && reads_as_words(value) {
+        if is_sensitive_name(key) && !is_secret_name(key) && reads_as_words(value) {
             self.redact(value)
         } else {
             self.redact_keyed(key, value)
@@ -139,25 +141,33 @@ pub fn redact_keyed_shown(key: &str, value: &str) -> String {
 
 /// Applies the per-line redaction rules and reports whether a decision reached the end of the line.
 fn redact_line(rules: &Rules, line: &str) -> (String, bool) {
-    let (line, mut open) = redact_tokens(rules, line);
-    let (line, o) = redact_auth_schemes(&line);
-    open |= o;
-    let (line, o) = redact_url_credentials(&line);
-    open |= o;
-    let (line, o) = redact_flag_values(&line);
-    open |= o;
-    let (line, o) = redact_credential_options(&line);
-    open |= o;
-    let (line, o) = redact_assignments(&line);
-    (line, open | o)
+    if line.is_empty() {
+        return (String::new(), false);
+    }
+    let mut edits = Vec::new();
+    let mut open = find_tokens(rules, line, &mut edits);
+    open |= find_auth_schemes(line, &mut edits);
+    open |= find_url_credentials(line, &mut edits);
+    open |= find_flag_values(line, &mut edits);
+    open |= find_header_values(line, &mut edits);
+    open |= find_credential_options(line, &mut edits);
+    open |= find_assignments(line, &mut edits);
+    open |= find_cut_tokens(line, &mut edits);
+    (apply_edits(line, edits), open)
 }
 
-/// Masks a value, hiding short values whole.
-fn mask_any(secret: &str) -> String {
-    if secret.chars().count() <= 4 {
-        "****".to_owned()
-    } else {
-        mask(secret)
+/// A secret that a rule found in a line, and the mask to write for it.
+struct Edit {
+    start: usize,
+    end: usize,
+    mask: String,
+}
+
+impl Edit {
+    /// Builds the edit that masks one span of a line.
+    fn of(line: &str, start: usize, end: usize) -> Self {
+        let mask = mask(&line[start..end]);
+        Self { start, end, mask }
     }
 }
 
@@ -170,42 +180,53 @@ const COMMAND_HEADERS: &[&str] = &[
     "x-api-key:",
 ];
 
-/// Applies byte-range edits to a line in order.
-fn apply_edits(line: &str, mut edits: Vec<(usize, usize, String)>) -> String {
-    if edits.is_empty() {
-        return line.to_owned();
-    }
-    edits.sort_by_key(|(s, _, _)| *s);
+/// Masks the union of the edits in a line.
+fn apply_edits(line: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|edit| (edit.start, Reverse(edit.end)));
     let mut out = String::with_capacity(line.len());
     let mut copied = 0;
-    for (s, e, replacement) in edits {
-        if s < copied {
-            continue;
+    let mut edits = edits.into_iter().peekable();
+    while let Some(mut edit) = edits.next() {
+        let widest = edit.end;
+        while let Some(next) = edits.next_if(|next| next.start < edit.end) {
+            edit.end = edit.end.max(next.end);
         }
-        out.push_str(&line[copied..s]);
-        out.push_str(&replacement);
-        copied = e;
+        out.push_str(&line[copied..edit.start]);
+        if edit.end == widest {
+            out.push_str(&edit.mask);
+        } else {
+            let quote = |c: &char| matches!(c, '\'' | '"' | '\\');
+            let union = line[edit.start..edit.end].chars();
+            out.push_str(&mask(&union.filter(|c| !quote(c)).collect::<String>()));
+        }
+        copied = edit.end;
     }
     out.push_str(&line[copied..]);
     out
 }
 
-/// Returns the quote character open after `text`, when `open` was open before it.
-fn open_quote_after(text: &str, mut open: Option<char>) -> Option<char> {
-    for c in text.chars() {
-        match (open, c) {
-            (None, '\'' | '"') => open = Some(c),
-            (Some(q), c) if c == q => open = None,
+/// Returns where a quote closes at or after a position, leaving out escaped quotes.
+fn closing_quote(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b if b == quote => return Some(at),
             _ => {}
         }
+        at += 1;
     }
-    open
+    None
 }
 
-/// Masks the value of each credential header in a line.
-fn redact_header_values(line: &str) -> (String, bool) {
+/// Returns the length of the text before the first blank, quote, comma or closing bracket.
+fn token_len(text: &str) -> usize {
+    text.find([' ', '\t', '"', '\'', ',', ')', ']', '}'])
+        .unwrap_or(text.len())
+}
+
+/// Finds the value of each credential header in a line.
+fn find_header_values(line: &str, edits: &mut Vec<Edit>) -> bool {
     let lower = line.to_ascii_lowercase();
-    let mut edits = Vec::new();
     let mut open = false;
     for header in CREDENTIAL_HEADERS {
         let mut from = 0;
@@ -214,23 +235,27 @@ fn redact_header_values(line: &str) -> (String, bool) {
             let marker = from + pos;
             let start = marker + header.len();
             let value_start = start + line[start..].len() - line[start..].trim_start().len();
-            quote = open_quote_after(&line[read..marker], quote);
+            quote = quote_state(&line.as_bytes()[read..marker], quote);
             read = marker;
-            let value_end = match quote {
-                Some(q) => line[value_start..]
-                    .find(q)
-                    .map_or(line.len(), |at| value_start + at),
-                None => line.len(),
+            let close = quote.and_then(|q| closing_quote(line.as_bytes(), value_start, q));
+            let attached = close.filter(|&close| {
+                let next = line.as_bytes().get(close + 1);
+                close == value_start && next.is_some_and(|&b| is_token_byte(b))
+            });
+            let value_start = attached.map_or(value_start, |close| close + 1);
+            let value_end = match attached {
+                Some(_) => value_start + token_len(&line[value_start..]),
+                None => close.unwrap_or(line.len()),
             };
             open |= value_end == line.len();
             let value = &line[value_start..value_end];
             if !value.is_empty() && !is_masked(value) {
-                edits.push((value_start, value_end, mask_any(value)));
+                edits.push(Edit::of(line, value_start, value_end));
             }
             from = value_end.max(start);
         }
     }
-    (apply_edits(line, edits), open)
+    open
 }
 
 /// Returns the shell words of a line as byte spans.
@@ -333,9 +358,18 @@ fn credential_args_reach(program: &str, words: &[&str]) -> (Vec<(usize, usize, u
             }
         }
     };
+    let cookie = |i: usize, from: usize, hits: &mut Vec<(usize, usize, usize)>| {
+        let Some(w) = word(i) else { return };
+        let (s, e) = value_range(w, from);
+        if w[s..e].contains('=') {
+            hits.push((i, s, e));
+        }
+    };
     for (i, w) in words.iter().enumerate() {
         match program {
             "curl" => match *w {
+                "--cookie" => cookie(i + 1, 0, &mut hits),
+                _ if w.starts_with("--cookie=") => cookie(i, "--cookie=".len(), &mut hits),
                 "--user" | "--proxy-user" => after_colon(i + 1, 0, &mut hits),
                 "--oauth2-bearer" => whole(i + 1, 0, &mut hits),
                 "--header" => header(i + 1, 0, &mut hits),
@@ -361,6 +395,7 @@ fn credential_args_reach(program: &str, words: &[&str]) -> (Vec<(usize, usize, u
                         match c {
                             'u' | 'U' => after_colon(word, from, &mut hits),
                             'H' => header(word, from, &mut hits),
+                            'b' => cookie(word, from, &mut hits),
                             _ => {}
                         }
                         break;
@@ -411,10 +446,10 @@ thread_local! {
 
 const COMMAND_SEPARATORS: &[&str] = &["|", "||", "&&", ";", "&"];
 
-/// Masks credentials that command-line options carry.
-fn redact_credential_options(line: &str) -> (String, bool) {
-    let (line, mut open) = redact_header_values(line);
-    let (spans, quote_open) = shell_word_spans(&line);
+/// Finds the credentials that command-line options carry.
+fn find_credential_options(line: &str, edits: &mut Vec<Edit>) -> bool {
+    let mut open = false;
+    let (spans, quote_open) = shell_word_spans(line);
     let words: Vec<&str> = spans.iter().map(|&(s, e)| &line[s..e]).collect();
     let mut command_end = vec![words.len(); words.len() + 1];
     for k in (0..words.len()).rev() {
@@ -427,7 +462,6 @@ fn redact_credential_options(line: &str) -> (String, bool) {
         };
     }
     let mut read: Vec<(&str, usize)> = Vec::new();
-    let mut edits = Vec::new();
     for (p, program) in words.iter().enumerate() {
         let program = program
             .rsplit([';', '|', '&', '(', '`'])
@@ -459,11 +493,15 @@ fn redact_credential_options(line: &str) -> (String, bool) {
             if !is_masked(secret) {
                 let (_, word_end) = spans[p + 1 + i];
                 let word = &line[word_start..word_end];
-                edits.push((word_start + s, word_start + e, shell_mask(word, 0, s, e)));
+                edits.push(Edit {
+                    start: word_start + s,
+                    end: word_start + e,
+                    mask: shell_mask(word, 0, s, e),
+                });
             }
         }
     }
-    (apply_edits(&line, edits), open)
+    open
 }
 
 /// Returns whether a value reads as plain words rather than a credential.
@@ -555,28 +593,33 @@ fn reads_as_words(value: &str) -> bool {
     parts >= 2 || (parts == 1 && last <= 10)
 }
 
-/// Masks every token-shaped secret in a line.
-fn redact_tokens(rules: &Rules, line: &str) -> (String, bool) {
-    let open = !line.ends_with([' ', '\t']);
-    let Ok(found) = super::rules::secrets(line) else {
-        return ("****".to_owned(), true);
+/// Finds every token-shaped secret in a line.
+fn find_tokens(rules: &Rules, line: &str, edits: &mut Vec<Edit>) -> bool {
+    let Ok(found) = super::rules::secrets_to_mask(line) else {
+        edits.push(Edit {
+            start: 0,
+            end: line.len(),
+            mask: "****".to_owned(),
+        });
+        return true;
     };
-    let mut spans: Vec<Range<usize>> = found.into_iter().map(|(span, _)| span).collect();
-    spans.extend(prefixed_tokens(rules, line));
-    spans.sort_by_key(|span| span.start);
-    let mut out = String::with_capacity(line.len());
-    let mut copied = 0;
-    let mut spans = spans.into_iter().peekable();
-    while let Some(mut span) = spans.next() {
-        while let Some(next) = spans.next_if(|next| next.start < span.end) {
-            span.end = span.end.max(next.end);
+    let found = found.into_iter().map(|(span, _)| span);
+    let spans = found.chain(prefixed_tokens(rules, line));
+    edits.extend(spans.map(|span| Edit::of(line, span.start, span.end)));
+    !line.ends_with([' ', '\t'])
+}
+
+/// Finds every long word whose end may have gone with the private key right after it.
+fn find_cut_tokens(line: &str, edits: &mut Vec<Edit>) -> bool {
+    for (end, _) in line.match_indices("[REDACTED PEM ") {
+        let word = line.as_bytes()[..end].iter().rev();
+        let word = word.take_while(|&&b| is_name_byte(b) || matches!(b, b'~' | b':'));
+        let len = word.count();
+        if len >= MIN_SECRET_CHARS {
+            edits.push(Edit::of(line, end - len, end));
         }
-        out.push_str(&line[copied..span.start]);
-        out.push_str(&mask(&line[span.clone()]));
-        copied = span.end;
     }
-    out.push_str(&line[copied..]);
-    (out, open)
+    line.ends_with("[REDACTED ")
 }
 
 /// Returns the JSON web tokens and the tokens with a known prefix that stand on their own.
@@ -609,28 +652,19 @@ fn prefixed_tokens(rules: &Rules, line: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// Masks the credential after an authorization scheme.
-fn redact_auth_schemes(line: &str) -> (String, bool) {
+/// Finds the credential after an authorization scheme.
+fn find_auth_schemes(line: &str, edits: &mut Vec<Edit>) -> bool {
     let lower = line.to_ascii_lowercase();
     let about_auth = lower.contains("authorization");
-    let mut open = !about_auth
-        && AUTH_SCHEMES
-            .iter()
-            .filter(|scheme| !scheme.eq_ignore_ascii_case("bearer"))
-            .any(|scheme| {
-                let scheme = scheme.to_ascii_lowercase();
-                let found = scheme_positions(&lower, &scheme).next().is_some();
-                found
-            });
-    let out = AUTH_SCHEMES
-        .iter()
-        .filter(|scheme| about_auth || scheme.eq_ignore_ascii_case("bearer"))
-        .fold(line.to_string(), |text, scheme| {
-            let (text, o) = redact_after(&text, scheme);
-            open |= o;
-            text
-        });
-    (out, open)
+    let mut open = false;
+    for &scheme in AUTH_SCHEMES {
+        if about_auth || scheme == "bearer" {
+            open |= find_after(line, &lower, scheme, edits);
+        } else {
+            open |= scheme_positions(&lower, scheme).next().is_some();
+        }
+    }
+    open
 }
 
 /// Returns where a scheme stands in a line followed by a blank.
@@ -641,23 +675,19 @@ fn scheme_positions<'a>(lower: &'a str, scheme: &'a str) -> impl Iterator<Item =
         .filter(|&end| matches!(lower.as_bytes().get(end), Some(b' ' | b'\t')))
 }
 
-/// Masks the word following each occurrence of a marker word.
-fn redact_after(line: &str, marker: &str) -> (String, bool) {
-    let lower = line.to_ascii_lowercase();
-    let marker = marker.to_ascii_lowercase();
+/// Finds the word following each occurrence of a marker word.
+fn find_after(line: &str, lower: &str, marker: &str, edits: &mut Vec<Edit>) -> bool {
     let bytes = line.as_bytes();
-    let mut edits = Vec::new();
     let mut open = false;
     let mut from = 0;
-    for after in scheme_positions(&lower, &marker) {
+    for after in scheme_positions(lower, marker) {
         if after < from {
             continue;
         }
-        let value_start = after
-            + bytes[after..]
-                .iter()
-                .take_while(|b| matches!(b, b' ' | b'\t'))
-                .count();
+        let word = skip_blanks(bytes, after);
+        let quotes = bytes[word..].iter();
+        let quotes = quotes.take_while(|b| matches!(b, b'"' | b'\'' | b'\\'));
+        let value_start = word + quotes.count();
         let value_len = bytes[value_start..]
             .iter()
             .take_while(|&&b| is_token_byte(b) || matches!(b, b'.' | b'=' | b'/' | b'+'))
@@ -665,51 +695,39 @@ fn redact_after(line: &str, marker: &str) -> (String, bool) {
         let value_end = value_start + value_len;
         open |= value_end == line.len();
         if value_len >= MIN_SECRET_CHARS {
-            edits.push((value_start, value_end, mask(&line[value_start..value_end])));
+            edits.push(Edit::of(line, value_start, value_end));
         }
         from = value_end;
     }
-    (apply_edits(line, edits), open)
+    open
 }
 
-/// Masks the password in a URL's credentials.
-fn redact_url_credentials(line: &str) -> (String, bool) {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+/// Finds the password in a URL's credentials.
+fn find_url_credentials(line: &str, edits: &mut Vec<Edit>) -> bool {
+    let mut from = 0;
     let mut open = false;
-    while let Some(pos) = rest.find("://") {
-        let authority_start = pos + "://".len();
-        let authority = &rest[authority_start..];
+    while let Some(pos) = line[from..].find("://") {
+        from += pos + "://".len();
+        let authority = &line[from..];
         let limit = authority
             .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
             .unwrap_or(authority.len());
         open |= limit == authority.len();
-        let masked = authority[..limit].rfind('@').and_then(|at| {
+        let password = authority[..limit].rfind('@').and_then(|at| {
             let colon = authority[..at].find(':')?;
-            let password = &authority[colon + 1..at];
-            (!password.is_empty()).then(|| (colon + 1, at, mask_any(password)))
+            (colon + 1 < at).then_some((from + colon + 1, from + at))
         });
-        match masked {
-            Some((start, end, replacement)) => {
-                out.push_str(&rest[..authority_start + start]);
-                out.push_str(&replacement);
-                rest = &rest[authority_start + end..];
-            }
-            None => {
-                out.push_str(&rest[..authority_start]);
-                rest = &rest[authority_start..];
-            }
+        if let Some((start, end)) = password {
+            edits.push(Edit::of(line, start, end));
+            from = end;
         }
     }
-    out.push_str(rest);
-    (out, open)
+    open
 }
 
-/// Masks the value of a space-separated sensitive flag.
-fn redact_flag_values(line: &str) -> (String, bool) {
+/// Finds the value of a space-separated sensitive flag.
+fn find_flag_values(line: &str, edits: &mut Vec<Edit>) -> bool {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut copied = 0;
     let mut i = 0;
     let mut open = false;
     let blank = |b: u8| b == b' ' || b == b'\t';
@@ -736,16 +754,21 @@ fn redact_flag_values(line: &str) -> (String, bool) {
         let (value_start, value_end) = value_span(bytes, name_end, blank);
         open |= value_end == bytes.len();
         let value = &line[value_start..value_end];
-        if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) && !value.starts_with('-')
-        {
-            out.push_str(&line[copied..value_start]);
-            out.push_str(&shell_mask(line, neutral, value_start, value_end));
-            copied = value_end;
+        let option = value.starts_with("--");
+        if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) && !option {
+            edits.push(Edit {
+                start: value_start,
+                end: value_end,
+                mask: shell_mask(line, neutral, value_start, value_end),
+            });
         }
-        i = value_end.max(i + 1);
+        i = if option {
+            value_start
+        } else {
+            value_end.max(i + 1)
+        };
     }
-    out.push_str(&line[copied..]);
-    (out, open)
+    open
 }
 
 /// Returns the value that starts at a position, read as one shell word.
@@ -835,7 +858,7 @@ fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
     };
     let inside = lead.or(before);
     let mut out: String = lead.map(char::from).into_iter().collect();
-    out.push_str(&mask_any(&kept));
+    out.push_str(&mask(&kept));
     if inside != after {
         out.extend(inside.into_iter().chain(after).map(char::from));
     }
@@ -955,12 +978,19 @@ pub fn is_sensitive_name(name: &str) -> bool {
     SENSITIVE_NAME_PARTS.iter().any(|part| upper.contains(part))
 }
 
-/// Masks the value of an assignment whose name looks like it holds a secret.
-fn redact_assignments(line: &str) -> (String, bool) {
+/// Returns whether a name clearly denotes a secret, not only perhaps as one with `key` or `token` does.
+fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let mut clear = SENSITIVE_NAME_PARTS
+        .iter()
+        .filter(|part| !matches!(**part, "KEY" | "TOKEN"));
+    clear.any(|part| upper.contains(part))
+}
+
+/// Finds the value of an assignment whose name looks like it holds a secret.
+fn find_assignments(line: &str, edits: &mut Vec<Edit>) -> bool {
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(line.len());
-    let mut copied = 0;
     let mut i = 0;
     let mut open = false;
     let mut flow = FlowDepth::default();
@@ -1023,18 +1053,20 @@ fn redact_assignments(line: &str) -> (String, bool) {
         open |= value_end == len || (yaml && line[value_end..].trim().is_empty());
         let value = &line[value_start..value_end];
         if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) {
-            out.push_str(&line[copied..value_start]);
-            if shell_read {
-                out.push_str(&shell_mask(line, neutral, value_start, value_end));
-            } else {
-                out.push_str(&mask(value));
-            }
-            copied = value_end;
+            edits.push(Edit {
+                start: value_start,
+                end: value_end,
+                mask: if shell_read {
+                    shell_mask(line, neutral, value_start, value_end)
+                } else {
+                    mask(value)
+                },
+            });
         }
-        i = value_end.max(i + 1);
+        let names_another = value.ends_with([':', '=']);
+        i = (value_end - usize::from(names_another)).max(i + 1);
     }
-    out.push_str(&line[copied..]);
-    (out, open)
+    open
 }
 
 #[cfg(test)]
@@ -1051,13 +1083,192 @@ mod tests {
         assert_eq!(redact(text), text);
         assert_eq!(
             own.redact(text),
-            "use ****c123, ****-9x8 and acme_abc; not xacme_abc123"
+            "use ****c123, **** and acme_abc; not xacme_abc123"
         );
         assert_eq!(own.redact_keyed("note", "acme_abc123"), "****c123");
         assert_eq!(own.redact_keyed_shown("note", "acme_abc123"), "****c123");
         for prefix in ["", "acme.", "clé_", "a b"] {
             let refused = Rules::default().with_token_prefix(prefix, 6);
             assert_eq!(refused.unwrap_err(), InvalidPrefix, "{prefix:?}");
+        }
+    }
+
+    /// Returns a header with a made-up value.
+    fn header(name: &str, value: &str) -> String {
+        format!("{name}: {value}")
+    }
+
+    #[test]
+    fn a_mask_never_shows_most_of_a_short_secret() {
+        let own = |prefix: &str| Rules::default().with_token_prefix(prefix, 0).unwrap();
+        assert_eq!(own("x").redact("x"), "****");
+        assert_eq!(own("zq").redact("zq12345"), "****");
+        for secret in ["a", "abcd", "abcde", "abcdefg"] {
+            assert_eq!(
+                redact(&header("Cookie", secret)),
+                header("Cookie", "****"),
+                "{secret}"
+            );
+            assert_eq!(
+                redact(&format!("x://u:{secret}@h")),
+                "x://u:****@h",
+                "{secret}"
+            );
+        }
+        assert_eq!(
+            redact(&header("Cookie", "abcdefgh")),
+            header("Cookie", "****efgh")
+        );
+    }
+
+    #[test]
+    fn a_value_under_a_clearly_secret_name_is_masked_however_short() {
+        for name in ["password", "DB_PASSWD", "client_secret", "passphrase"] {
+            for value in ["a", "hunter2", "-mysecret", "1234"] {
+                let masked = redact_keyed(name, value);
+                assert!(!masked.contains(value), "{name} {value}: {masked}");
+                assert_eq!(redact_keyed_shown(name, value), masked);
+            }
+            assert_eq!(redact_keyed(name, ""), "");
+        }
+        assert_eq!(redact_keyed("api_key", "short"), "short");
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_a_header_value() {
+        for name in ["Cookie", "X-Api-Key", "Proxy-Authorization"] {
+            let value = r#"a=\"b\"; sid=supersecret123"#;
+            for text in [
+                format!("\"{}\" next", header(name, value)),
+                format!("run -H \"{}\" next", header(name, value)),
+                format!("{{\"h\": \"{}\"}}", header(name, value)),
+            ] {
+                let out = redact(&text);
+                assert!(!out.contains("supersecret"), "{text}: {out}");
+            }
+            let text = format!("\"{}\" next", header(name, "sid=supersecret123"));
+            assert_eq!(
+                redact(&text),
+                format!("\"{}\" next", header(name, "****t123"))
+            );
+        }
+        let text = header("Authorization", r#"Bearer \"abcdefghijklmnop\" x"#);
+        assert!(!redact(&text).contains("abcdefghijkl"), "{}", redact(&text));
+    }
+
+    #[test]
+    fn a_value_right_after_a_quoted_header_name_is_masked() {
+        let name = header("X-Api-Key", "");
+        assert_eq!(
+            redact(&format!("run -H \"{name}\"Zq9Wm2Kx7Lp4 next")),
+            format!("run -H \"{name}\"****7Lp4 next")
+        );
+        for text in [format!("send(\"{name}\" + value)"), format!("(\"{name}\")")] {
+            assert_eq!(redact(&text), text);
+        }
+    }
+
+    #[test]
+    fn an_option_in_the_place_of_a_value_still_names_its_own() {
+        for (text, expected) in [
+            (
+                concat!("tool --api-token --pass", "word Zq9Wm2Kx7Lp4 next"),
+                concat!("tool --api-token --pass", "word ****7Lp4 next"),
+            ),
+            (
+                concat!("tool --pass", "word -Zq9Wm2Kx7Lp4 next"),
+                concat!("tool --pass", "word ****7Lp4 next"),
+            ),
+            (
+                concat!("a pass", "word=passphrase: Zq9Wm2Kx7Lp4"),
+                concat!("a pass", "word=****ase: ****7Lp4"),
+            ),
+        ] {
+            assert_eq!(redact(text), expected);
+        }
+    }
+
+    #[test]
+    fn a_bare_carriage_return_ends_a_line() {
+        let command = concat!("cu", "rl -u a:supersecret");
+        assert_eq!(
+            redact(&format!("ok\r{command}\rok")),
+            format!("ok\r{}\rok", concat!("cu", "rl -u a:****cret"))
+        );
+        for end in ["\r", "\r\n", "\n"] {
+            assert_eq!(
+                redact(&format!("{}{end}next", header("X-Api-Key", "abcd"))),
+                format!("{}{end}next", header("X-Api-Key", "****"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_cookie_option_of_curl_is_masked() {
+        for option in [
+            "-b sid=supersecret123",
+            "-bsid=supersecret123",
+            "-sb 'sid=supersecret123; a=b'",
+            "--cookie sid=supersecret123",
+            "--cookie=sid=supersecret123",
+        ] {
+            let out = redact(&format!("curl {option} https://x"));
+            assert!(!out.contains("supersecret"), "{option}: {out}");
+            assert!(out.ends_with(" https://x"), "{out}");
+        }
+        let file = "curl -b cookies.txt https://x";
+        assert_eq!(redact(file), file);
+    }
+
+    #[test]
+    fn a_token_never_hides_the_marker_of_another_rule() {
+        let secret = concat!("Zq9Wm2Kx7", "Lp4Vv8Bb5Nn3");
+        for text in [
+            header("xoxb-nameCookie", &format!("sid={secret}")),
+            header("xoxb-1234567890-nameCookie", &format!("sid={secret}")),
+            format!("ghp_abcdefghijklmnopqrstuvwxyzPassword={secret}"),
+        ] {
+            let out = redact(&text);
+            assert!(!out.contains(&secret[..12]), "{text}: {out}");
+        }
+        for text in [
+            "Bearer 5VRTxoxb-Authorization-Zq9Wm2",
+            "Bearer 5VRTxoxb-1234567890-Zq9Wm2",
+        ] {
+            assert_eq!(redact(text), "Bearer ****9Wm2");
+        }
+    }
+
+    #[test]
+    fn words_that_only_look_like_tokens_are_left_alone() {
+        for text in [
+            "label: xoxo-from-all-of-us",
+            "class=\"xoxo-greeting-card\"",
+            "id = xoxr-round-trip-test",
+            "/9sk-shipping-and-returns-policy-page",
+            "2024-sk-learning-resources-for-everyone",
+            "mask_sk-shipping-and-returns-policy",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        let hex = "0123456789abcdef".repeat(2);
+        for text in [
+            format!("SK{hex}ff"),
+            format!("SK{hex}-x"),
+            format!("aSK{hex}"),
+            format!("key-{hex}0"),
+            format!("monkey-{hex}"),
+            format!("{hex}-us1-east"),
+        ] {
+            assert_eq!(redact(&text), text);
+        }
+        for text in [
+            format!("SK{hex}"),
+            format!("x key-{hex}, y"),
+            format!("{hex}-us1"),
+            "a%3Dsk-shipping-and-returns-policy-page".to_owned(),
+        ] {
+            assert!(redact(&text).contains("****"), "{text}");
         }
     }
 

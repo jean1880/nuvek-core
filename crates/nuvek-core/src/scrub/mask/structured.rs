@@ -1,5 +1,8 @@
 use super::pem::{Pem, PEM_MASK};
-use super::{is_masked, is_sensitive_name, mask, Rules, COMMAND_HEADERS, MIN_SECRET_CHARS};
+use super::{
+    is_masked, is_name_byte, is_secret_name, is_sensitive_name, mask, reads_as_words, Rules,
+    COMMAND_HEADERS, MIN_SECRET_CHARS,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -13,9 +16,12 @@ const LITERALS: &[&str] = &["true", "false", "null"];
 /// Says that JSON text is nested too deep to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the JSON text is nested too deep to check for secrets")]
+#[non_exhaustive]
 pub struct TooDeep;
 
 /// JSON text after masking, and what masking changed besides values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaskedJson {
     pub text: String,
     pub keys_changed: bool,
@@ -293,40 +299,154 @@ fn shape(text: &str) -> Result<Shape, TooDeep> {
     }
 }
 
-/// The name that a value stands under, and whether it says that the value is a secret.
-#[derive(Clone)]
-struct Name {
-    text: Rc<str>,
-    sensitive: bool,
-    header: bool,
+const COUNTER_NAMES: &[&str] = &[
+    "max_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "max_input_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "cached_input_tokens",
+    "reasoning_output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "token_count",
+];
+
+const HARMLESS_KEY_WORDS: &[&str] = &[
+    "key",
+    "keys",
+    "keyword",
+    "keywords",
+    "keyboard",
+    "keyframe",
+    "keyframes",
+    "hotkey",
+    "hotkeys",
+    "primary",
+    "foreign",
+    "unique",
+    "composite",
+    "sort",
+    "order",
+    "group",
+    "partition",
+    "has",
+    "is",
+    "row",
+    "column",
+    "index",
+    "object",
+    "cache",
+    "map",
+    "parent",
+    "type",
+    "name",
+];
+
+const MAX_IDENTIFIER_CHARS: usize = 32;
+
+/// What a name says about the value under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Weak,
+    Counter,
+    Secret,
 }
 
-impl Name {
-    fn new(text: &str) -> Self {
+impl Kind {
+    fn of(name: &str) -> Self {
         let header = |header: &&str| {
             let header = header.strip_suffix(':').unwrap_or(header);
-            header.eq_ignore_ascii_case(text.trim())
+            header.eq_ignore_ascii_case(name.trim())
         };
-        Self {
-            text: text.into(),
-            sensitive: is_sensitive_name(text),
-            header: COMMAND_HEADERS.iter().any(header) || header(&"set-cookie"),
+        if COMMAND_HEADERS.iter().any(header) || header(&"set-cookie") {
+            return Self::Secret;
+        }
+        let words = words_of(name);
+        if words.iter().any(|word| word == "pin") {
+            return Self::Secret;
+        }
+        if !is_sensitive_name(name) {
+            return Self::Plain;
+        }
+        let harmless = |word: &String| HARMLESS_KEY_WORDS.contains(&word.as_str());
+        if COUNTER_NAMES.contains(&words.join("_").as_str()) {
+            Self::Counter
+        } else if words.iter().all(harmless) {
+            Self::Weak
+        } else {
+            Self::Secret
         }
     }
 }
 
-/// What was read in one list: a key that may still be open, and the option before the next string.
-#[derive(Default)]
-struct List {
-    pem: Pem,
-    option: Option<String>,
+/// Returns the words of a name in lower case, split at marks and at capitals.
+fn words_of(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut chars = name.chars().peekable();
+    let mut before = None;
+    while let Some(c) = chars.next() {
+        let hump = c.is_uppercase()
+            && (before.is_some_and(|b: char| !b.is_uppercase())
+                || chars.peek().is_some_and(|next| next.is_lowercase()));
+        before = Some(c);
+        if hump || !c.is_alphanumeric() {
+            words.push(String::new());
+        }
+        if let Some(word) = words.last_mut().filter(|_| c.is_alphanumeric()) {
+            word.extend(c.to_lowercase());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words
 }
 
-/// An object or a list around the value being read.
+/// The name that a value stands under, and what it says about the value.
+#[derive(Clone)]
+struct Name {
+    text: Rc<str>,
+    kind: Kind,
+}
+
+impl Name {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            kind: Kind::of(text),
+        }
+    }
+
+    /// Returns the name for what is inside an object or a list under this one.
+    fn nested(mut self) -> Self {
+        if self.kind == Kind::Counter {
+            self.kind = Kind::Secret;
+        }
+        self
+    }
+
+    /// Returns the name that decides for a value under `self` inside what is under `outer`.
+    fn inside(self, outer: Option<&Self>) -> Self {
+        match outer {
+            Some(outer) if outer.kind == Kind::Secret => outer.clone(),
+            Some(outer) if outer.kind == Kind::Weak && self.kind == Kind::Plain => outer.clone(),
+            _ => self,
+        }
+    }
+}
+
+/// An object or a list around the value being read, and the option before the next string of a list.
 struct Level {
     under: Option<Name>,
     name: Option<Name>,
-    list: Option<List>,
+    list: bool,
+    option: Option<Name>,
 }
 
 /// A name or value to mask.
@@ -334,10 +454,10 @@ struct Part<'a> {
     token: Token,
     text: &'a str,
     name: Option<&'a Name>,
-    list: Option<&'a mut List>,
+    option: Option<&'a mut Option<Name>>,
 }
 
-/// Masks the names, the strings and, under a sensitive name, the other values of scanned JSON text.
+/// Masks the names, the strings and, under a name that says it is a secret, the numbers of scanned JSON text.
 fn walk(
     text: &str,
     parent: Option<&Name>,
@@ -356,7 +476,7 @@ fn walk(
         let span = scanner.span.clone();
         let name = match levels.last() {
             None => parent,
-            Some(level) if level.list.is_some() => level.under.as_ref(),
+            Some(level) if level.list => level.under.as_ref(),
             Some(level) => level.name.as_ref(),
         }
         .cloned();
@@ -368,14 +488,16 @@ fn walk(
             }
             Token::Object | Token::Array => {
                 levels.push(Level {
-                    under: name,
+                    under: name.map(Name::nested),
                     name: None,
-                    list: (token == Token::Array).then(List::default),
+                    list: token == Token::Array,
+                    option: None,
                 });
                 continue;
             }
             Token::Bare => {
-                if original == "null" || !name.as_ref().is_some_and(|name| name.sensitive) {
+                let secret = name.as_ref().is_some_and(|name| name.kind == Kind::Secret);
+                if !secret || LITERALS.contains(&original) {
                     continue;
                 }
                 Cow::Borrowed(original)
@@ -385,17 +507,16 @@ fn walk(
                 decode(&original[1..original.len() - 1])
             }
         };
-        let level = levels.last_mut();
+        let level = levels.last_mut().filter(|level| level.list);
         let safe = mask(Part {
             token,
             text: &read,
             name: name.as_ref().filter(|_| token != Token::Key),
-            list: level.and_then(|level| level.list.as_mut()),
+            option: level.map(|level| &mut level.option),
         });
         if token == Token::Key {
             if let Some(level) = levels.last_mut() {
-                let outer = level.under.as_ref().filter(|outer| outer.sensitive);
-                level.name = Some(outer.cloned().unwrap_or_else(|| Name::new(&read)));
+                level.name = Some(Name::new(&read).inside(level.under.as_ref()));
             }
         }
         if safe != read {
@@ -410,7 +531,7 @@ fn walk(
     Ok(masked)
 }
 
-/// Hands every name and string of JSON text to `mask`, and every number and boolean under a sensitive name.
+/// Hands every name and string of JSON text to `mask`, and every number under a name that says it is a secret.
 pub fn mask_json(
     text: &str,
     parent: Option<&str>,
@@ -433,6 +554,17 @@ pub fn redact_text(parent: Option<&str>, text: &str) -> String {
     Rules::default().redact_text(parent, text)
 }
 
+/// Splits an argument such as `--name=value` or `name=value` into its name and its value.
+fn split_argument(text: &str) -> Option<(&str, Option<&str>)> {
+    let (name, value) = match text.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (text, None),
+    };
+    let bare = name.trim_start_matches('-');
+    let option = bare.len() < name.len() || value.is_some();
+    (option && !bare.is_empty() && bare.bytes().all(is_name_byte)).then_some((bare, value))
+}
+
 impl Rules {
     /// Masks every secret in text that may be JSON, and everything under a name that says it is a secret.
     #[must_use]
@@ -442,48 +574,99 @@ impl Rules {
 
     /// Masks a text that lies `within` that many strings of other JSON text.
     fn redact_within(&self, parent: Option<&Name>, text: &str, within: usize) -> String {
-        let json = match shape(text) {
+        let shape = match shape(text) {
             Ok(Shape::Plain) => return self.redact_leaf(parent, text),
-            Ok(_) if within < MAX_TEXTS_WITHIN => {
-                walk(text, parent, |part| self.redact_part(part, within + 1))
-            }
-            Ok(_) | Err(TooDeep) => Err(Stop::TooDeep),
+            Ok(shape) if within < MAX_TEXTS_WITHIN => shape,
+            Ok(_) | Err(TooDeep) => return WITHHELD.to_owned(),
         };
-        json.map_or_else(|_| WITHHELD.to_owned(), |masked| masked.text)
+        let mut pem = Pem::default();
+        let masked = walk(text, parent, |part| {
+            self.redact_part(part, &mut pem, within + 1)
+        });
+        match masked {
+            Ok(masked) if shape == Shape::Mixed => self.redact(&masked.text),
+            Ok(masked) => masked.text,
+            Err(_) => WITHHELD.to_owned(),
+        }
     }
 
-    /// Masks one name or value of JSON text.
-    fn redact_part(&self, part: Part<'_>, within: usize) -> String {
-        match part.token {
-            Token::Key => return self.redact_plain(part.text),
-            Token::Text => {}
-            _ => return hide(part.text),
+    /// Masks one name or value of JSON text, with the private key that may be open before it.
+    fn redact_part(&self, part: Part<'_>, pem: &mut Pem, within: usize) -> String {
+        let Part { token, text, .. } = part;
+        if token == Token::Bare {
+            return hide(text);
         }
-        let Some(list) = part.list else {
-            return self.redact_within(part.name, part.text, within);
-        };
-        let in_key = list.pem.in_private_key();
-        list.pem.pass(part.text);
-        list.pem.pass("\n");
-        if in_key {
+        let in_key = pem.in_private_key();
+        pem.pass(text);
+        pem.pass("\n");
+        if in_key && (token == Token::Text || !reads_as_words(text)) {
             return PEM_MASK.to_owned();
         }
-        let option = list.option.take();
-        if part.text.starts_with('-') {
-            list.option = Some(part.text)
-                .filter(|option| !option.contains('=') && is_sensitive_name(option))
-                .map(str::to_owned);
-        } else if let Some(option) = option {
-            return self.redact_keyed(&option, part.text);
+        if token == Token::Key {
+            return self.redact_plain(text);
         }
-        self.redact_within(part.name, part.text, within)
+        let secret = part.name.is_some_and(|name| name.kind == Kind::Secret);
+        match part.option {
+            Some(option) if !secret => self.redact_argument(option, part.name, text, within),
+            _ => self.redact_within(part.name, text, within),
+        }
+    }
+
+    /// Masks a string of a list, which may be an option or the value of the option before it.
+    fn redact_argument(
+        &self,
+        option: &mut Option<Name>,
+        parent: Option<&Name>,
+        text: &str,
+        within: usize,
+    ) -> String {
+        let argument = split_argument(text);
+        let named = argument.map(|(name, value)| (Name::new(name), value));
+        let named = named.filter(|(name, _)| name.kind != Kind::Plain);
+        if let Some(before) = option.take() {
+            if !text.starts_with('-') || is_secret_name(&before.text) {
+                if let Some((name, None)) = named.filter(|_| text.starts_with("--")) {
+                    *option = Some(name);
+                }
+                return self.redact_setting(&before, text);
+            }
+        }
+        match named {
+            Some((name, Some(value))) => {
+                let start = &text[..text.len() - value.len()];
+                if self.redact_leaf(parent, text).starts_with(start) {
+                    format!("{start}{}", self.redact_setting(&name, value))
+                } else {
+                    hide(text)
+                }
+            }
+            Some((name, None)) => {
+                *option = Some(name);
+                self.redact_within(parent, text, within)
+            }
+            None => self.redact_within(parent, text, within),
+        }
+    }
+
+    /// Masks the value of an option.
+    fn redact_setting(&self, name: &Name, value: &str) -> String {
+        if name.kind == Kind::Counter && is_number(value) {
+            value.to_owned()
+        } else {
+            self.redact_leaf(Some(name), value)
+        }
     }
 
     /// Masks a text that is not JSON.
     fn redact_leaf(&self, parent: Option<&Name>, text: &str) -> String {
-        match parent {
-            Some(name) if name.sensitive || name.header => hide(text),
-            _ => self.redact_plain(text),
+        let harmless = || {
+            (text.len() < MIN_SECRET_CHARS && is_number(text))
+                || (text.chars().count() <= MAX_IDENTIFIER_CHARS && reads_as_words(text))
+        };
+        match parent.map_or(Kind::Plain, |name| name.kind) {
+            Kind::Secret | Kind::Counter => hide(text),
+            Kind::Weak if !harmless() => hide(text),
+            Kind::Weak | Kind::Plain => self.redact_plain(text),
         }
     }
 
@@ -503,12 +686,10 @@ impl Rules {
     }
 }
 
-/// Masks a value whole, without its last four characters when it is short.
+/// Masks a value whole.
 fn hide(value: &str) -> String {
     if value.is_empty() || is_masked(value) {
         value.to_owned()
-    } else if value.chars().count() < MIN_SECRET_CHARS {
-        "****".to_owned()
     } else {
         mask(value)
     }
@@ -640,7 +821,8 @@ mod tests {
             ("null", "null"),
             ("1234", r#""****""#),
             ("-1234567.5e+3", r#""****5e+3""#),
-            ("true", r#""****""#),
+            ("true", "true"),
+            ("false", "false"),
             (
                 r#"[ 1, "two",[3 ,[]] ]"#,
                 r#"[ "****", "****",["****" ,[]] ]"#,
@@ -680,19 +862,110 @@ mod tests {
             ),
             (
                 r#"{"authorization":{"type":"oauth","on":true}}"#,
-                r#"{"authorization":{"type":"oauth","on":true}}"#,
+                r#"{"authorization":{"type":"****","on":true}}"#,
             ),
+            (
+                r#"{"Cookie":{"sid":["supersecret123",7]}}"#,
+                r#"{"Cookie":{"sid":["****t123","****"]}}"#,
+            ),
+            (
+                r#"{"Cookie":"{\"sid\":\"supersecret123\"}","n":"supersecret123"}"#,
+                r#"{"Cookie":"{\"sid\":\"****t123\"}","n":"supersecret123"}"#,
+            ),
+            (
+                r#"{"password":["--token","hunter2","--x=hunter2"]}"#,
+                r#"{"password":["****","****","****ter2"]}"#,
+            ),
+            (
+                r#"["--password","s3cr3t","s3cr3t"]"#,
+                r#"["--password","****","s3cr3t"]"#,
+            ),
+            (r#"["--token","s3cr3t"]"#, r#"["--token","****"]"#),
+            (
+                r#"["--password","-mysecret","--token","abc"]"#,
+                r#"["--password","****cret","--token","****"]"#,
+            ),
+            (
+                r#"["--password","--token","abc"]"#,
+                r#"["--password","****","****"]"#,
+            ),
+            (
+                r#"["--max-tokens","4096","PASSWORD=abc","--pin","1234","a=b"]"#,
+                r#"["--max-tokens","4096","PASSWORD=****","--pin","****","a=b"]"#,
+            ),
+            (
+                r#"["--password=s3cr3t","--sort=asc"]"#,
+                r#"["--password=****","--sort=asc"]"#,
+            ),
+            (r#"["--sort-key","asc"]"#, r#"["--sort-key","asc"]"#),
             (
                 r#"["tool","--password","hunter2hunter2","--verbose","words"]"#,
                 r#"["tool","--password","****ter2","--verbose","words"]"#,
             ),
             (
                 r#"["--password","--verbose","words here"]"#,
-                r#"["--password","--verbose","words here"]"#,
+                r#"["--password","****bose","words here"]"#,
             ),
         ] {
             assert_eq!(clean(text), expected);
         }
+    }
+
+    #[test]
+    fn counters_and_harmless_names_keep_their_values() {
+        for text in [
+            r#"{"max_tokens":4096,"total_tokens":123,"maxTokens":1,"input_tokens":1.5}"#,
+            r#"{"usage":{"output_tokens":[],"prompt_tokens":17}}"#,
+            r#"{"key":"user_id"}"#,
+            r#"{"primary_key":7,"keyword":"searching","keys":["created_at","name"]}"#,
+            r#"{"has_key":false,"password":null,"secret":true}"#,
+        ] {
+            assert_eq!(clean(text), text);
+        }
+        for (text, expected) in [
+            (r#"{"max_tokens":"4096"}"#, r#"{"max_tokens":"****"}"#),
+            (r#"{"max_tokens":[4096]}"#, r#"{"max_tokens":["****"]}"#),
+            (
+                r#"{"max_tokens":{"n":4096}}"#,
+                r#"{"max_tokens":{"n":"****"}}"#,
+            ),
+            (
+                r#"{"password":{"max_tokens":4096}}"#,
+                r#"{"password":{"max_tokens":"****"}}"#,
+            ),
+            (r#"{"my_tokens":4096}"#, r#"{"my_tokens":"****"}"#),
+            (r#"{"token":4096}"#, r#"{"token":"****"}"#),
+            (
+                r#"{"pin":1234,"cardPin":"1234"}"#,
+                r#"{"pin":"****","cardPin":"****"}"#,
+            ),
+            (
+                r#"{"key":"hunter2","api_key":"swordfish"}"#,
+                r#"{"key":"****","api_key":"****fish"}"#,
+            ),
+            (r#"{"key":"Zq9Zq9Zq9Zq9"}"#, r#"{"key":"****9Zq9"}"#),
+            (
+                r#"{"spin":1,"key":{"password":1}}"#,
+                r#"{"spin":1,"key":{"password":"****"}}"#,
+            ),
+        ] {
+            assert_eq!(clean(text), expected);
+        }
+    }
+
+    #[test]
+    fn strings_beside_json_are_also_read_as_plain_text() {
+        let secret = "Zq9Zq9Zq9Zq9";
+        for text in [
+            format!("{{\"a\":1}}\n\"password=\" \"{secret}\""),
+            format!("\"--password\" {{}} \"x\" \"password: {secret}\""),
+            format!("[] \"password\" : {secret}"),
+        ] {
+            let out = clean(&text);
+            assert!(!out.contains(secret), "{text}: {out}");
+        }
+        let text = "{\"a\":1}\n\"plain\" 7 [\"b\"]";
+        assert_eq!(clean(text), text);
     }
 
     #[test]
@@ -777,7 +1050,7 @@ mod tests {
             "\"a\nb\u{1}\"",
         ] {
             for start in ["", "\u{FEFF}"] {
-                let text = format!("{start}{{\"x\": {other}, \"pin\": 1, \"secret\": 98765432}}");
+                let text = format!("{start}{{\"x\": {other}, \"n\": 1, \"secret\": 98765432}}");
                 let expected = text.replace("98765432", "\"****5432\"");
                 assert_eq!(clean(&text), expected);
             }
@@ -892,21 +1165,20 @@ mod tests {
         values.collect::<Result<_, _>>().ok()
     }
 
-    /// Returns a value with every string, and every number and boolean under a name, blanked.
+    /// Returns a value with every string, and every number under a secret name, blanked.
     fn outline(value: &Value, named: bool) -> Value {
         match value {
             Value::Array(items) => items.iter().map(|item| outline(item, named)).collect(),
             Value::Object(fields) => {
                 let fields = fields.iter();
                 let blank = |(name, value): (&String, &Value)| {
-                    let named = named || is_sensitive_name(name);
+                    let named = named || Kind::of(name) == Kind::Secret;
                     (name.clone(), outline(value, named))
                 };
                 Value::Object(fields.map(blank).collect())
             }
             Value::String(_) => Value::from("text"),
-            Value::Null => Value::Null,
-            _ if named => Value::from("text"),
+            Value::Number(_) if named => Value::from("text"),
             other => other.clone(),
         }
     }
@@ -928,7 +1200,7 @@ mod tests {
             }
             let values = parse(&text).filter(|values| {
                 let container = |value: &Value| value.is_object() || value.is_array();
-                values.iter().any(container)
+                !values.is_empty() && values.iter().all(container)
             });
             let Some(values) = values else {
                 continue;

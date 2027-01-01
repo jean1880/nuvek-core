@@ -1,5 +1,5 @@
 use super::*;
-use nuvek_core::scrub::mask::stream::{StreamKey, StreamSanitiser};
+use nuvek_core::scrub::mask::stream::StreamSanitiser;
 
 /// Returns the text of every sample, ordinary text included.
 fn texts() -> Vec<String> {
@@ -16,7 +16,7 @@ fn texts() -> Vec<String> {
 /// Streams the pieces and checks that they publish exactly `expected`, and never anything else first.
 fn check<'a>(pieces: impl Iterator<Item = &'a [u8]>, expected: &str, case: &str) {
     let mut sanitiser = StreamSanitiser::default();
-    let key = StreamKey::default();
+    let key = ("session", 7);
     let mut shown = String::new();
     for piece in pieces {
         shown.push_str(&sanitiser.push_bytes(&key, piece).text);

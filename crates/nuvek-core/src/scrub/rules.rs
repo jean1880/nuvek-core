@@ -39,6 +39,7 @@ enum Edge {
     #[default]
     None,
     Start,
+    Word,
     Whole,
 }
 
@@ -51,6 +52,8 @@ struct Entry {
     pattern: String,
     #[serde(default)]
     edge: Edge,
+    mask_pattern: Option<String>,
+    mask_edge: Option<Edge>,
     #[serde(default)]
     short: Vec<String>,
     examples: Vec<String>,
@@ -92,17 +95,35 @@ struct Rule {
     edge: Edge,
     bare: OnceLock<Option<Regex>>,
     edged: OnceLock<Option<Regex>>,
+    to_mask: Option<Box<Rule>>,
 }
 
 impl Rule {
     /// Takes the rule from its entry.
     fn new(entry: Entry) -> Self {
+        let to_mask = (entry.mask_pattern.is_some() || entry.mask_edge.is_some()).then(|| {
+            let pattern = entry.mask_pattern.as_ref().unwrap_or(&entry.pattern);
+            Box::new(Self::of(
+                &entry.name,
+                pattern,
+                entry.mask_edge.unwrap_or(entry.edge),
+            ))
+        });
         Self {
-            name: entry.name,
-            pattern: entry.pattern,
-            edge: entry.edge,
+            to_mask,
+            ..Self::of(&entry.name, &entry.pattern, entry.edge)
+        }
+    }
+
+    /// Builds a rule that finds the same for every caller.
+    fn of(name: &str, pattern: &str, edge: Edge) -> Self {
+        Self {
+            name: name.to_owned(),
+            pattern: pattern.to_owned(),
+            edge,
             bare: OnceLock::new(),
             edged: OnceLock::new(),
+            to_mask: None,
         }
     }
 
@@ -137,6 +158,7 @@ impl Rule {
         self.compile(&match self.edge {
             Edge::None => format!("({pattern})"),
             Edge::Start => format!("{EDGE_START}({pattern})"),
+            Edge::Word => format!("{EDGE_WHOLE}({pattern})"),
             Edge::Whole => format!("{EDGE_WHOLE}({pattern}){EDGE_END}"),
         })
     }
@@ -251,9 +273,13 @@ impl RuleSet {
     }
 
     /// Returns where every secret lies and the name of its rule, in order and merged.
-    fn secrets(&'static self, text: &str) -> Result<Vec<Found>, Malformed> {
+    fn secrets(&'static self, text: &str, to_mask: bool) -> Result<Vec<Found>, Malformed> {
         let mut found = Vec::new();
         for rule in self.candidates(text) {
+            let rule = match &rule.to_mask {
+                Some(other) if to_mask => other,
+                _ => rule,
+            };
             let Some(regex) = rule.regex_for(text)? else {
                 continue;
             };
@@ -291,7 +317,12 @@ impl RuleSet {
 
 /// Returns every secret the rules find, in order and merged.
 pub(super) fn secrets(text: &str) -> Result<Vec<Found>, Malformed> {
-    RULES.as_ref().ok_or(Malformed)?.secrets(text)
+    RULES.as_ref().ok_or(Malformed)?.secrets(text, false)
+}
+
+/// Returns every secret the rules find, read the way `scrub::mask` reads them.
+pub(super) fn secrets_to_mask(text: &str) -> Result<Vec<Found>, Malformed> {
+    RULES.as_ref().ok_or(Malformed)?.secrets(text, true)
 }
 
 /// Returns the prefixes after which a few characters are enough where the last four stay readable.
@@ -312,7 +343,7 @@ mod tests {
 
     /// Masks a text by the given rules.
     fn masked(rules: &'static RuleSet, text: &str) -> String {
-        let found = rules.secrets(text);
+        let found = rules.secrets(text, false);
         found.map_or(PLACEHOLDER.to_string(), |found| {
             replace_found(text, &found, |_| PLACEHOLDER.to_string())
         })
@@ -383,6 +414,13 @@ mod tests {
                         rule.name
                     );
                 }
+                let to_mask = secrets_to_mask(&made_up.text).ok().unwrap();
+                assert_eq!(
+                    to_mask.first().map(|(span, _)| span.clone()),
+                    Some(0..made_up.text.len()),
+                    "{}: {template} is not masked whole",
+                    rule.name
+                );
             }
         }
     }

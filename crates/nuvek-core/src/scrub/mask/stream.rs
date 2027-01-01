@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 
 use super::pem::Pem;
-use super::{redact_line, Rules};
+use super::{redact_line, Rules, LINE_ENDS};
 
 pub const DEFAULT_PER_STREAM_BYTES: usize = 64 * 1024;
 
@@ -14,18 +14,44 @@ pub const WITHHELD_NOTICE: &str = "[withheld: text too long to check for secrets
 
 const PIECE_BYTES: usize = 4096;
 
-const KEEP_CAPACITY: usize = 4096;
+const SPARE_BYTES: usize = 64;
+
+const MORE_REFUSED: usize = 64 * 1024;
 
 const LONG_LINE: usize = 4096;
 const JUDGE_SHARE: usize = 32;
 const JUDGE_SHARE_LONG: usize = 8;
 
-/// Limits on what the sanitiser may hold.
+/// Limits on what the sanitiser may hold, to change one by one from the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limits {
     pub per_stream_bytes: usize,
     pub aggregate_bytes: usize,
     pub max_streams: usize,
+}
+
+impl Limits {
+    /// Sets how many bytes one stream may hold.
+    #[must_use]
+    pub fn with_per_stream_bytes(mut self, bytes: usize) -> Self {
+        self.per_stream_bytes = bytes;
+        self
+    }
+
+    /// Sets how many bytes all streams together may hold.
+    #[must_use]
+    pub fn with_aggregate_bytes(mut self, bytes: usize) -> Self {
+        self.aggregate_bytes = bytes;
+        self
+    }
+
+    /// Sets how many streams may hold text at once.
+    #[must_use]
+    pub fn with_max_streams(mut self, streams: usize) -> Self {
+        self.max_streams = streams;
+        self
+    }
 }
 
 impl Default for Limits {
@@ -38,17 +64,9 @@ impl Default for Limits {
     }
 }
 
-/// A stream's identity: worker, generation, item and stream.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct StreamKey {
-    pub worker: String,
-    pub generation: u64,
-    pub item: String,
-    pub stream: String,
-}
-
 /// What one call made safe to show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Published {
     pub text: String,
     pub replace: bool,
@@ -142,8 +160,27 @@ impl Stream {
         }
     }
 
-    /// Keeps every buffer within `budget`: the line goes first, then base64 lines, then the stream is sealed.
+    /// Gives back memory that holds no text and is more than the text would grow into.
+    fn trim(&mut self) {
+        let least = |len: usize| 2 * len + SPARE_BYTES;
+        if self.line.capacity() > least(self.line.len()) {
+            self.line.shrink_to(least(self.line.len()));
+        }
+        if self.pem.retained() > least(self.pem.retained_least()) {
+            self.pem.shrink(self.pem.held() + SPARE_BYTES);
+        }
+    }
+
+    /// Keeps every buffer within `budget`: empty room goes first, then the line, then base64 lines.
     fn enforce(&mut self, budget: usize, p: &mut Published) {
+        if self.retained() <= budget {
+            return;
+        }
+        let least = self.pem.retained_least() + self.line.len() + self.carry.len();
+        let spare = budget.saturating_sub(least);
+        self.line.shrink_to(self.line.len() + spare / 2);
+        self.pem.shrink(spare / 4);
+        self.carry.shrink_to_fit();
         if self.retained() <= budget {
             return;
         }
@@ -173,17 +210,19 @@ impl Stream {
         p.withheld_bytes += self.line.len() - self.cut + extra;
         notice(p);
         self.reset_line();
+        self.line = String::new();
         self.discarding = true;
     }
 
     /// Runs the line stage, publishing what is safe.
     fn lines(&mut self, text: &str, budget: usize, p: &mut Published) {
-        for (i, segment) in text.split('\n').enumerate() {
-            if i > 0 {
-                self.end_line(p);
-                p.text.push('\n');
-            }
+        for piece in text.split_inclusive(LINE_ENDS) {
+            let segment = piece.trim_end_matches(LINE_ENDS);
             self.append(segment, budget, p);
+            if segment.len() < piece.len() {
+                self.end_line(p);
+                p.text.push_str(&piece[segment.len()..]);
+            }
         }
         self.publish_safe_prefix(p);
     }
@@ -197,7 +236,7 @@ impl Stream {
             p.withheld_bytes += segment.len();
             return;
         }
-        let room = budget.saturating_sub(self.pem.retained() + self.carry.capacity());
+        let room = budget.saturating_sub(self.pem.retained_least() + self.carry.len());
         let needed = self.line.len() + segment.len();
         if needed > room {
             self.overflow_line(segment.len(), p);
@@ -214,11 +253,8 @@ impl Stream {
     }
 
     fn reset_line(&mut self) {
-        if self.line.capacity() > KEEP_CAPACITY {
-            self.line = String::new();
-        } else {
-            self.line.clear();
-        }
+        self.line.clear();
+        self.line.shrink_to(PIECE_BYTES);
         self.cut = 0;
         self.out_len = 0;
         self.judged = 0;
@@ -315,12 +351,12 @@ fn decode(mut carry: Vec<u8>, bytes: &[u8]) -> (String, Vec<u8>) {
     }
 }
 
-/// Publishes streamed text per stream.
+/// Publishes streamed text per stream, each known by a key of the caller's own.
 pub struct StreamSanitiser {
     rules: Rules,
-    streams: HashMap<BoundedKey, Stream>,
-    refused: HashSet<BoundedKey>,
-    saturated: bool,
+    streams: HashMap<Id, Stream>,
+    refused: HashSet<Id>,
+    overrun: bool,
     seeds: (RandomState, RandomState),
     limits: Limits,
     retained: usize,
@@ -337,29 +373,8 @@ impl std::fmt::Debug for StreamSanitiser {
     }
 }
 
-const MAX_KEY_FIELD_BYTES: usize = 256;
-
-const KEY_FIELD_PREFIX_BYTES: usize = 192;
-
-/// One [`StreamKey`] field as stored.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum KeyField {
-    Whole(Box<[u8]>),
-    Long {
-        prefix: Box<[u8]>,
-        len: usize,
-        digest: [u64; 2],
-    },
-}
-
-/// A [`StreamKey`] with every field bounded: what the sanitiser stores and compares.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BoundedKey {
-    worker: KeyField,
-    generation: u64,
-    item: KeyField,
-    stream: KeyField,
-}
+/// A caller's key as stored: two digests with seeds that nobody else knows.
+type Id = [u64; 2];
 
 impl Default for StreamSanitiser {
     fn default() -> Self {
@@ -379,37 +394,15 @@ impl StreamSanitiser {
             rules,
             streams: HashMap::new(),
             refused: HashSet::new(),
-            saturated: false,
+            overrun: false,
             seeds: (RandomState::new(), RandomState::new()),
             limits,
             retained: 0,
         }
     }
 
-    fn field(&self, raw: &str) -> KeyField {
-        let bytes = raw.as_bytes();
-        if bytes.len() <= MAX_KEY_FIELD_BYTES {
-            return KeyField::Whole(bytes.into());
-        }
-        let digest = |seed: &RandomState| {
-            let mut hasher = seed.build_hasher();
-            hasher.write(bytes);
-            hasher.finish()
-        };
-        KeyField::Long {
-            prefix: bytes[..KEY_FIELD_PREFIX_BYTES].into(),
-            len: bytes.len(),
-            digest: [digest(&self.seeds.0), digest(&self.seeds.1)],
-        }
-    }
-
-    fn id(&self, key: &StreamKey) -> BoundedKey {
-        BoundedKey {
-            worker: self.field(&key.worker),
-            generation: key.generation,
-            item: self.field(&key.item),
-            stream: self.field(&key.stream),
-        }
+    fn id(&self, key: &(impl Hash + ?Sized)) -> Id {
+        [self.seeds.0.hash_one(key), self.seeds.1.hash_one(key)]
     }
 
     /// Returns the bytes all streams retain now.
@@ -422,28 +415,38 @@ impl StreamSanitiser {
         self.streams.len()
     }
 
-    /// Returns whether too many streams were refused to remember.
+    /// Returns whether so many streams are refused that new ones are refused without a notice.
     pub fn saturated(&self) -> bool {
-        self.saturated
+        self.overrun || self.refused.len() > self.limits.max_streams
     }
 
-    /// Runs `f` on a key's stream within its byte budget.
+    /// Refuses a stream until it is finished or cancelled.
+    fn refuse(&mut self, id: Id) {
+        let most = self.limits.max_streams.saturating_add(MORE_REFUSED);
+        if self.refused.len() < most {
+            self.refused.insert(id);
+        } else if !self.refused.contains(&id) {
+            self.overrun = true;
+        }
+    }
+
+    /// Runs `f` on a stream within its byte budget.
     fn feed(
         &mut self,
-        key: &StreamKey,
+        id: Id,
         input_len: usize,
         p: &mut Published,
         f: impl FnOnce(&mut Stream, usize, &mut Published),
     ) {
-        let key = self.id(key);
-        if self.refused.contains(&key) {
-            p.withheld_bytes += input_len;
+        if input_len == 0 {
             return;
         }
-        let existing = self.streams.remove(&key);
+        let existing = self.streams.remove(&id);
         let had = existing.is_some();
-        if !had && self.saturated {
+        let full = self.streams.len() >= self.limits.max_streams;
+        if !had && (self.overrun || self.refused.contains(&id) || (full && self.saturated())) {
             p.withheld_bytes += input_len;
+            self.refuse(id);
             return;
         }
         let mut stream = existing.unwrap_or_else(|| Stream {
@@ -460,70 +463,70 @@ impl StreamSanitiser {
         if stream.is_idle() {
             return;
         }
-        if !had && self.streams.len() >= self.limits.max_streams {
+        if !had && full {
             p.withheld_bytes += stream.uncertain();
             notice(p);
-            if self.refused.len() < self.limits.max_streams {
-                self.refused.insert(key);
-            } else {
-                self.saturated = true;
-            }
+            self.refuse(id);
             return;
         }
+        stream.trim();
         self.retained += stream.retained();
-        self.streams.insert(key, stream);
+        self.streams.insert(id, stream);
     }
 
-    fn take(&mut self, key: &StreamKey) -> Option<Stream> {
-        let stream = self.streams.remove(&self.id(key))?;
+    fn take(&mut self, id: Id) -> Option<Stream> {
+        let stream = self.streams.remove(&id)?;
         self.retained -= stream.retained();
         Some(stream)
     }
 
     /// Adds `chunk` to `key`'s stream; returns what became safe to publish.
-    pub fn push(&mut self, key: &StreamKey, chunk: &str) -> Published {
+    pub fn push(&mut self, key: &(impl Hash + ?Sized), chunk: &str) -> Published {
         let mut p = Published::default();
-        self.feed(key, chunk.len(), &mut p, |s, budget, p| {
+        self.feed(self.id(key), chunk.len(), &mut p, |s, budget, p| {
             s.feed_str(chunk, budget, p)
         });
         p
     }
 
     /// Adds raw bytes to `key`'s stream.
-    pub fn push_bytes(&mut self, key: &StreamKey, chunk: &[u8]) -> Published {
+    pub fn push_bytes(&mut self, key: &(impl Hash + ?Sized), chunk: &[u8]) -> Published {
         let mut p = Published::default();
-        self.feed(key, chunk.len(), &mut p, |s, budget, p| {
+        self.feed(self.id(key), chunk.len(), &mut p, |s, budget, p| {
             s.feed_bytes(chunk, budget, p)
         });
         p
     }
 
     /// Ends `key`'s stream: publishes the rest of its last line, redacted, and forgets it.
-    pub fn finish(&mut self, key: &StreamKey) -> Published {
+    pub fn finish(&mut self, key: &(impl Hash + ?Sized)) -> Published {
         let mut p = Published::default();
-        if self.refused.remove(&self.id(key)) {
+        let id = self.id(key);
+        if self.refused.remove(&id) {
             return p;
         }
-        if let Some(stream) = self.take(key) {
+        if let Some(stream) = self.take(id) {
             stream.finish(&mut p);
         }
         p
     }
 
     /// Abandons `key`'s stream.
-    pub fn cancel(&mut self, key: &StreamKey) -> Published {
+    pub fn cancel(&mut self, key: &(impl Hash + ?Sized)) -> Published {
         let mut p = Published::default();
-        self.refused.remove(&self.id(key));
-        if let Some(stream) = self.take(key) {
+        let id = self.id(key);
+        self.refused.remove(&id);
+        if let Some(stream) = self.take(id) {
             p.withheld_bytes = stream.uncertain();
         }
         p
     }
 
     /// Replaces `key`'s stream with a provider's snapshot.
-    pub fn replace_snapshot(&mut self, key: &StreamKey, full_text: &str) -> Published {
-        self.refused.remove(&self.id(key));
-        self.take(key);
+    pub fn replace_snapshot(&mut self, key: &(impl Hash + ?Sized), full_text: &str) -> Published {
+        let id = self.id(key);
+        self.refused.remove(&id);
+        self.take(id);
         let mut p = self.push(key, full_text);
         p.replace = true;
         p
@@ -535,6 +538,17 @@ mod tests {
     use super::super::redact;
     use super::super::tests::fx;
     use super::*;
+
+    const KEEP_CAPACITY: usize = 4096;
+
+    /// A key such as a caller may use.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+    struct StreamKey {
+        worker: String,
+        generation: u64,
+        item: String,
+        stream: String,
+    }
 
     const PEM: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
@@ -678,17 +692,17 @@ mod tests {
         "[REDACTED PEM BLOCK]",
         "café TOKEN=****ééé€ ghp_ßßßßßßßßßßßß 日本語 password: ****dé!!",
         "{\"api_key\": \"****cret\"\":\"****aces",
-        "API_KEY=****234\r\nnext line\r\n",
+        "API_KEY=****1234\r\nnext line\r\n",
         "[REDACTED PEM BLOCK]\r\nafter\r\n",
         "Authorization: Bearer ****mnop\r\nBasic dXNlcjpodW50ZXIyaHVudGVy\r\n",
-        "curl -u alice:****ass\r\n https://x",
+        "curl -u alice:****pass\r\n https://x",
         "\"api_key\":\"abc\r\ndefghijklmnop\"\r\n",
         "url https://user:pa\r\nss@host/x and https://u:****3456@h/\r\n",
         "pre \u{FFFD}[REDACTED PEM BLOCK]\u{FFFD} post",
         concat!("pass", "word: ****et99"),
         "****ijkl\u{FFFD}mnopqrstuvwxyz0123 and Bearer abc\u{FFFD}defghijklmn",
         "-----BEG\u{FFFD}IN KEY----- not a block; [REDACTED PEM BLOCK] tail",
-        "Cookie: ****456\r\nX-Api-Key:\t****7890",
+        "Cookie: ****3456\r\nX-Api-Key:\t****7890",
     ];
 
     fn baseline_inputs() -> Vec<Vec<u8>> {
@@ -1247,14 +1261,14 @@ mod tests {
             max_streams: 4,
             ..Limits::default()
         });
-        let line = format!("{}\n", "x".repeat(65_000));
+        let line = format!("{}\n", "x_".repeat(32_500));
         for k in 0..300 {
             assert_eq!(s.push(&sk(k), &line).text, line);
             assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
         }
         assert_eq!(s.push(&sk(5000), ""), Published::default());
         assert_eq!(s.open_streams(), 0);
-        s.push(&sk(1), &"y".repeat(60_000));
+        s.push(&sk(1), &"y_".repeat(30_000));
         assert!(s.retained_bytes() >= 60_000);
         s.push(&sk(1), "\n-----BEGIN");
         assert!(s.retained_bytes() < KEEP_CAPACITY);
@@ -1308,11 +1322,8 @@ mod tests {
         let mut other = huge();
         other.generation = 1;
         assert!(s.push(&other, "ghp_def").overflowed);
-        let stored: Vec<&BoundedKey> = s.streams.keys().chain(s.refused.iter()).collect();
-        assert_eq!(stored.len(), 2);
-        for key in stored {
-            assert!(stored_bytes(key) <= 3 * MAX_KEY_FIELD_BYTES, "{key:?}");
-        }
+        let stored: Vec<Id> = s.streams.keys().chain(s.refused.iter()).copied().collect();
+        assert_eq!(stored, [s.id(&huge()), s.id(&other)]);
         let p = s.push(&other, "ghijklmnopqrstuvwxyz0123\n");
         assert_eq!((p.text.as_str(), p.withheld_bytes), ("", 25));
         let mut out = s.push(&huge(), "defghijklmnopqrstuvwxyz0123\n").text;
@@ -1322,19 +1333,11 @@ mod tests {
         assert_eq!(s.push(&other, "free again\n").text, "free again\n");
     }
 
-    fn stored_bytes(key: &BoundedKey) -> usize {
-        let field = |f: &KeyField| match f {
-            KeyField::Whole(bytes) => bytes.len(),
-            KeyField::Long { prefix, .. } => prefix.len() + 24,
-        };
-        field(&key.worker) + field(&key.item) + field(&key.stream) + 8
-    }
-
     /// Checks that keys differing only late never share state.
     #[test]
     fn keys_that_differ_only_late_never_share_state() {
         let long = |last: char| StreamKey {
-            item: format!("{}{last}", "x".repeat(KEY_FIELD_PREFIX_BYTES + 500)),
+            item: format!("{}{last}", "x".repeat(10_000)),
             ..StreamKey::default()
         };
         let (a, b) = (long('a'), long('b'));
@@ -1451,6 +1454,111 @@ mod tests {
             assert_eq!(out, "before [REDACTED PEM BLOCK]");
             assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
         }
+    }
+
+    #[test]
+    fn a_key_without_its_beginning_is_withheld_by_default() {
+        for count in [300, 5000] {
+            let text = format!(
+                "{}{}\nnext\n",
+                format!("{}\n", "A".repeat(64)).repeat(count),
+                edge("END")
+            );
+            for size in [1, 7, 4096, text.len()] {
+                let mut s = StreamSanitiser::default();
+                let mut out = String::new();
+                let mut noticed = false;
+                for chunk in text.as_bytes().chunks(size) {
+                    let p = s.push_bytes(&sk(0), chunk);
+                    noticed |= p.overflowed;
+                    out.push_str(&p.text);
+                }
+                out.push_str(&s.finish(&sk(0)).text);
+                assert!(!out.contains("AAAA"), "{count} by {size}");
+                assert!(out.ends_with("\nnext\n"), "{count} by {size}: {out:?}");
+                assert_eq!(noticed, count == 5000, "{count} by {size}");
+                if !noticed {
+                    assert_eq!(out, redact(&text));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_end_cut_in_two_streams_like_whole_text() {
+        let command = concat!("cu", "rl -u a:supersecret");
+        let password = concat!("pass", "word");
+        for end in ["\r", "\r\n", "\n", "\r\r\n"] {
+            let text = format!("ok{end}{command}{end}{password}: a b c d e{end}x y");
+            let expected = redact(&text);
+            assert!(!expected.contains("supersecret"), "{expected:?}");
+            for i in boundaries(&text) {
+                for j in boundaries(&text).into_iter().filter(|&j| j >= i) {
+                    assert_eq!(run(&[&text[..i], &text[i..j], &text[j..]]), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streams_recover_once_there_is_room() {
+        let mut s = StreamSanitiser::new(Limits {
+            max_streams: 1,
+            ..Limits::default()
+        });
+        for key in 0..4 {
+            s.push(&sk(key), "ghp_abcd");
+        }
+        assert!(s.saturated());
+        assert_eq!(s.push(&sk(9), "new\n").text, "");
+        s.finish(&sk(0));
+        assert_eq!(s.push(&sk(5), "new\nghp_").text, "new\n");
+        for key in 1..4 {
+            assert_eq!(s.push(&sk(key), "efghijklmnop tail\n").text, "");
+        }
+        for key in 1..10 {
+            s.cancel(&sk(key));
+        }
+        assert!(!s.saturated());
+        assert_eq!(s.push(&sk(1), "fresh\n").text, "fresh\n");
+    }
+
+    #[test]
+    fn room_kept_for_later_text_never_costs_a_stream_its_text() {
+        let text = "word ".repeat(12_000);
+        for limit in [text.len() + 16, 2 * text.len()] {
+            let mut s = StreamSanitiser::new(limits(limit, limit));
+            let mut out = String::new();
+            for chunk in text.as_bytes().chunks(5) {
+                let p = s.push_bytes(&sk(0), chunk);
+                assert!(!p.overflowed);
+                assert!(s.retained_bytes() <= limit);
+                out.push_str(&p.text);
+            }
+            out.push_str(&s.finish(&sk(0)).text);
+            assert_eq!(out, text);
+        }
+        let mut s = StreamSanitiser::new(limits(8192, 8192));
+        s.push(&sk(0), &format!("{}\nab", "word ".repeat(800)));
+        s.push(&sk(1), &"x".repeat(8000));
+        let mut out = s.push(&sk(0), "cd").text;
+        out.push_str(&s.finish(&sk(0)).text);
+        assert_eq!(out, "abcd");
+        let long = "x_".repeat(15_000);
+        let mut s = StreamSanitiser::new(limits(40_000, 40_000));
+        let mut out = String::new();
+        for chunk in long.as_bytes().chunks(5) {
+            out.push_str(&s.push_bytes(&sk(0), chunk).text);
+        }
+        out.push_str(&s.finish(&sk(0)).text);
+        assert!(out == long, "a line shorter than the limit was withheld");
+        let mut s = StreamSanitiser::new(limits(8192, 8192));
+        for key in 0..2 {
+            s.push(&sk(key), &"x_".repeat(2000));
+            s.push(&sk(key), "\nab");
+        }
+        assert!(s.retained_bytes() < 1024, "{}", s.retained_bytes());
+        assert!(!s.push(&sk(2), &"y_".repeat(3500)).overflowed);
     }
 
     #[test]

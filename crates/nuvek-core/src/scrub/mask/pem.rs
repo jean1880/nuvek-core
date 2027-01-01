@@ -9,10 +9,23 @@ const BEGIN_WORD: &str = "BEGIN ";
 const END_WORD: &str = "END ";
 
 const MARKER_LIMIT: usize = 1024;
-const FULL_LINE: usize = 40;
-const LINE_LIMIT: usize = 4096;
-const BODY_LIMIT: usize = 16 * 1024;
+const FULL_LINE: usize = 16;
 const OVERLONG_LABEL: &str = "\n";
+
+const PUBLIC_LABELS: &[&str] = &[
+    "CERTIFICATE-----",
+    "CERTIFICATE REQUEST-----",
+    "NEW CERTIFICATE REQUEST-----",
+    "TRUSTED CERTIFICATE-----",
+    "X509 CERTIFICATE-----",
+    "X509 CRL-----",
+    "PUBLIC KEY-----",
+    "RSA PUBLIC KEY-----",
+    "EC PARAMETERS-----",
+    "DH PARAMETERS-----",
+    "PGP PUBLIC KEY BLOCK-----",
+    "PGP SIGNATURE-----",
+];
 
 /// Where the text read so far stands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +98,12 @@ fn fit(text: &str) -> Fit {
     }
 }
 
+/// Returns whether the text after `-----BEGIN ` starts a label that holds nothing secret, and whether it is one.
+fn public_label(after: &str) -> (bool, bool) {
+    let partial = PUBLIC_LABELS.iter().any(|label| label.starts_with(after));
+    (partial, PUBLIC_LABELS.contains(&after))
+}
+
 /// Returns whether `c` can be part of a line of base64.
 fn is_body(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
@@ -147,6 +166,11 @@ impl Pem {
         self.held.capacity() + self.open.size()
     }
 
+    /// Returns the bytes that would be kept without empty room.
+    pub(super) fn retained_least(&self) -> usize {
+        self.held.len() + self.open.size()
+    }
+
     /// Returns the length of the text held back.
     pub(super) fn held(&self) -> usize {
         self.held.len()
@@ -165,12 +189,20 @@ impl Pem {
         !self.open.is_empty()
     }
 
-    /// Drops the base64 lines held back, unless a marker follows them, and returns their length.
+    /// Drops the base64 lines held back, but not a marker after them, and returns their length.
     pub(super) fn drop_body(&mut self) -> usize {
-        if self.state != State::Outside || self.marker.is_some() {
+        if self.state != State::Outside {
             return 0;
         }
-        std::mem::take(&mut self.held).len()
+        let end = self.marker.unwrap_or(self.held.len());
+        self.held = self.held[end..].to_owned();
+        self.marker = self.marker.map(|_| 0);
+        end
+    }
+
+    /// Gives back memory, keeping room for `spare` more bytes.
+    pub(super) fn shrink(&mut self, spare: usize) {
+        self.held.shrink_to(self.held.len() + spare);
     }
 
     /// Reads one character.
@@ -227,9 +259,16 @@ impl Pem {
         if let Some(start) = self.marker {
             self.held.push(c);
             let marker = &self.held[start..];
-            if marker == BEGIN {
-                out.push_str(&self.held[..start]);
-                self.enter(out);
+            if let Some(after) = marker.strip_prefix(BEGIN) {
+                let (partial, whole) = public_label(after);
+                if whole {
+                    self.release(out);
+                } else if !partial {
+                    let after = after.to_owned();
+                    out.push_str(&self.held[..start]);
+                    self.enter(out);
+                    after.chars().for_each(|c| self.block(c));
+                }
                 return;
             }
             match fit(marker) {
@@ -258,18 +297,13 @@ impl Pem {
             let line = std::mem::take(&mut self.body.line);
             self.held.push(c);
             self.body.escape = false;
-            self.body.lines |= (FULL_LINE..=LINE_LIMIT).contains(&line);
-            if !self.body.lines || self.held.len() > BODY_LIMIT {
+            self.body.lines |= line >= FULL_LINE;
+            if !self.body.lines {
                 self.release(out);
             }
         } else if is_body(c) && !self.body.escape {
             self.held.push(c);
             self.body.line += 1;
-            if self.body.line > LINE_LIMIT || self.held.len() > BODY_LIMIT {
-                let line = self.body.line;
-                self.release(out);
-                self.body.line = line;
-            }
         } else if c == '\\' && held && !self.body.escape {
             self.held.push(c);
             self.body.escape = true;
@@ -367,7 +401,7 @@ mod tests {
                 format!("{}\n{}", edge("BEGIN", ec), edge("END", rsa)),
                 ec,
             ),
-            ("CERTIFICATE", edge("BEGIN", rsa), rsa),
+            ("KEY", edge("BEGIN", rsa), rsa),
         ] {
             let (begin, end) = (edge("BEGIN", begin), edge("END", end));
             let text = format!("a\n{begin}\n{}\n{inner}\n{}\n{end}\nb", line(1), line(2));
@@ -410,6 +444,49 @@ mod tests {
             line(3)
         );
         assert_eq!(redact(&text), text);
+    }
+
+    #[test]
+    fn a_key_without_its_beginning_is_masked_however_long() {
+        for (width, count) in [(64, 300), (64, 5000), (20_000, 1), (70_000, 2)] {
+            let body = format!("{}\n", "A".repeat(width)).repeat(count);
+            let text = format!("{body}{}", edge("END", "PRIVATE KEY"));
+            assert_eq!(redact(&text), PEM_MASK, "{width} {count}");
+            assert_eq!(redact(&body), body);
+        }
+    }
+
+    #[test]
+    fn certificates_and_public_keys_stay_visible() {
+        for label in [
+            "CERTIFICATE",
+            "CERTIFICATE REQUEST",
+            "PUBLIC KEY",
+            "RSA PUBLIC KEY",
+            "PGP PUBLIC KEY BLOCK",
+        ] {
+            let (begin, end) = (edge("BEGIN", label), edge("END", label));
+            let text = format!("a\n{begin}\n{}\n{}\nab==\n{end}\nb", line(1), line(2));
+            assert_eq!(redact(&text), text);
+            let key = format!(
+                "{}\n{}\n{}",
+                edge("BEGIN", "PRIVATE KEY"),
+                line(3),
+                edge("END", "PRIVATE KEY")
+            );
+            assert_eq!(
+                redact(&format!("{text}\n{key}")),
+                format!("{text}\n{PEM_MASK}")
+            );
+            assert_eq!(
+                redact(&format!("{begin}\n{key}\n{end}")),
+                format!("{begin}\n{PEM_MASK}\n{end}")
+            );
+        }
+        for label in ["KEY", "CERTIFICATES", "SECRET PUBLIC KEY", "PGP MESSAGE"] {
+            let text = format!("{}\n{}", edge("BEGIN", label), line(1));
+            assert_eq!(redact(&text), PEM_MASK);
+        }
     }
 
     #[test]
