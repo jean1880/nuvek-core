@@ -42,7 +42,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::{LazyLock, Once, PoisonError, RwLock};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -934,14 +934,30 @@ pub fn gitleaks_clean(text: &str) -> bool {
     if has_secret(text) {
         return false;
     }
-    let Ok(mut tmp) = tempfile_txt() else {
-        return false; // cannot prove clean ⇒ quarantine
-    };
-    if tmp.file.write_all(text.as_bytes()).is_err() {
-        return false;
+    match gitleaks_scan("gitleaks", text, GITLEAKS_TIMEOUT) {
+        Ok(clean) => clean,
+        Err(reason) => {
+            SCANNER_WARNING.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "secret scanner unavailable, refusing unscanned text: {reason}"
+                );
+            });
+            false
+        }
     }
-    let _ = tmp.file.flush();
-    let mut cmd = Command::new("gitleaks");
+}
+
+/// Limits the unavailable-scanner warning to one line per process.
+static SCANNER_WARNING: Once = Once::new();
+
+/// Returns whether the scanner passed the text, or why it could not decide.
+fn gitleaks_scan(program: &str, text: &str, timeout: Duration) -> Result<bool, String> {
+    let mut tmp = tempfile_txt().map_err(|e| format!("temporary file: {e}"))?;
+    tmp.file
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("temporary file: {e}"))?;
+    let mut cmd = Command::new(program);
     cmd.args([
         "detect",
         "--no-git",
@@ -954,10 +970,14 @@ pub fn gitleaks_clean(text: &str) -> bool {
     ])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    // 0 = clean; 1 = finding; other/spawn-fail/timeout = error → dirty (fail-closed).
-    match command_output_timeout(cmd, GITLEAKS_TIMEOUT) {
-        Ok(Some(out)) => out.status.success(),
-        Ok(None) | Err(_) => false, // timed out or could not spawn ⇒ quarantine
+    match command_output_timeout(cmd, timeout) {
+        Ok(Some(out)) => match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(format!("{program} ended with {}", out.status)),
+        },
+        Ok(None) => Err(format!("{program} timed out after {}s", timeout.as_secs())),
+        Err(e) => Err(format!("cannot run {program}: {e}")),
     }
 }
 
@@ -1320,6 +1340,26 @@ impl Masker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scanner that is missing or broken gives a reason that omits the text.
+    #[test]
+    fn unavailable_scanner_is_not_a_finding() {
+        let text = "plain sentence";
+        let limit = Duration::from_secs(10);
+        let missing = gitleaks_scan("/nonexistent/scanner", text, limit).unwrap_err();
+        assert!(missing.contains("cannot run"), "{missing}");
+        let broken = gitleaks_scan("ls", text, limit).unwrap_err();
+        assert!(broken.contains("ended with"), "{broken}");
+        assert!(!missing.contains(text) && !broken.contains(text));
+    }
+
+    /// Exit codes 0 and 1 are the scanner's two verdicts.
+    #[test]
+    fn scanner_verdicts_follow_the_exit_code() {
+        let limit = Duration::from_secs(10);
+        assert_eq!(gitleaks_scan("true", "x", limit), Ok(true));
+        assert_eq!(gitleaks_scan("false", "x", limit), Ok(false));
+    }
 
     /// Key-material names ending in `key`, and a YAML block whose header key is itself
     /// secret-named (`auth:`): before the fix the header swallowed the next line's key, so the
