@@ -938,7 +938,10 @@ pub fn gitleaks_clean(text: &str) -> bool {
         Ok(clean) => clean,
         Err(reason) => {
             SCANNER_WARNING.call_once(|| {
-                eprintln!("secret scanner unavailable, refusing unscanned text: {reason}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "secret scanner unavailable, refusing unscanned text: {reason}"
+                );
             });
             false
         }
