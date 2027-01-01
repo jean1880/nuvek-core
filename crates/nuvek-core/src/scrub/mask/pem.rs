@@ -142,6 +142,32 @@ impl Pem {
         out
     }
 
+    /// Returns the bytes kept in memory.
+    pub(super) fn retained(&self) -> usize {
+        self.held.capacity() + self.open.size()
+    }
+
+    /// Returns the length of the text held back.
+    pub(super) fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Returns whether nothing that was read affects what follows.
+    pub(super) fn is_idle(&self) -> bool {
+        self.state == State::Outside
+            && self.held.is_empty()
+            && !self.body.lines
+            && self.body.line == 0
+    }
+
+    /// Drops the base64 lines held back, unless a marker follows them, and returns their length.
+    pub(super) fn drop_body(&mut self) -> usize {
+        if self.state != State::Outside || self.marker.is_some() {
+            return 0;
+        }
+        std::mem::take(&mut self.held).len()
+    }
+
     /// Reads one character.
     fn step(&mut self, c: char, out: &mut String) {
         match self.state {

@@ -2,6 +2,8 @@
 
 #[path = "../src/scrub/example.rs"]
 mod example;
+#[path = "score/stream.rs"]
+mod stream;
 
 use base64::Engine;
 use nuvek_core::scrub::{mask, redact, redact_config};

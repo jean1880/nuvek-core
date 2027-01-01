@@ -83,9 +83,20 @@ type Found = (std::ops::Range<usize>, &'static str);
 #[derive(Default)]
 struct OpenKeys {
     counts: HashMap<String, usize>,
+    size: usize,
 }
 
 impl OpenKeys {
+    /// Returns about what one label costs to keep, in bytes.
+    fn cost(label: &str) -> usize {
+        label.len() + 2 * std::mem::size_of::<(String, usize)>()
+    }
+
+    /// Returns about how many bytes the labels take.
+    fn size(&self) -> usize {
+        self.size
+    }
+
     /// Returns whether every key has ended.
     fn is_empty(&self) -> bool {
         self.counts.is_empty()
@@ -97,6 +108,7 @@ impl OpenKeys {
             *count += 1;
         } else {
             self.counts.insert(label.to_owned(), 1);
+            self.size += Self::cost(label);
         }
     }
 
@@ -108,6 +120,7 @@ impl OpenKeys {
         *count -= 1;
         if *count == 0 {
             self.counts.remove(label);
+            self.size -= Self::cost(label);
         }
         self.counts.is_empty()
     }

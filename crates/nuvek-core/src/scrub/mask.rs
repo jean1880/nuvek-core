@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod pem;
+pub mod stream;
 
 use pem::{Pem, PEM_MASK};
 
