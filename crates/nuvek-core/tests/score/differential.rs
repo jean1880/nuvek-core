@@ -52,13 +52,15 @@ fn ends_a_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
     let width = full.first().map_or(76, |line| line.len());
     first.len() >= 16
         && mixed(first)
-        && matches!(width, 64 | 70..=76)
-        && full.iter().all(|line| line.len() == width && mixed(line))
+        && matches!(width, 40..=76)
+        && full
+            .iter()
+            .all(|line| line.len() == width && mixed(line) && !line.contains('='))
         && last.len() <= width
 }
 
 /// Returns every deliberate exception, each of which has a shape that ordinary words have too.
-fn exceptions() -> [Exception; 4] {
+fn exceptions() -> [Exception; 5] {
     [
         Exception {
             name: "sk- inside a longer word",
@@ -97,6 +99,17 @@ fn exceptions() -> [Exception; 4] {
             name: "words before the last part of a private key",
             shape: r"(?:[A-Za-z0-9+/=\s]|\\[rn])+-----END (?:[A-Z0-9]+ )*PRIVATE KEY",
             broken_at: start_of_key_tail,
+        },
+        Exception {
+            name: "a token whose dashes close a broken block",
+            shape: r"-----BEGIN (?s:.*?)-----END (?s:.*?)[A-Za-z0-9_+/=~.:-]{16}-{5,}[A-Za-z0-9_+/=~.:](?s:.{0,5})",
+            broken_at: |found| {
+                let label = found.rfind("-----END ")? + "-----END ".len();
+                let closing = label + found[label..].find("-----")?;
+                let after = found[closing..].trim_start_matches('-');
+                let marker = after.starts_with("END ") || after.starts_with("BEGIN ");
+                (after.chars().count() <= 6 && !marker).then(|| found.len() - after.len())
+            },
         },
     ]
 }
@@ -358,5 +371,12 @@ fn each_exception_is_left_alone_by_mask_only() {
         assert_eq!(without_exceptions(&text).1, [name]);
         assert!(names.remove(name), "{name}");
     }
+    let (name, tail) = ("a token whose dashes close a broken block", "B".repeat(24));
+    let token = format!("{}{}-----{tail}", concat!("sk-", "proj-"), "A".repeat(24));
+    let text = format!("-----BEGIN !\n-----END {token}");
+    assert!(!redact(&text).contains(&tail) && mask::redact(&text).contains(&tail));
+    let (plain, found) = without_exceptions(&text);
+    assert!(found == [name] && redact(&plain).contains(&tail));
+    assert!(names.remove(name));
     assert!(names.is_empty(), "{names:?}");
 }

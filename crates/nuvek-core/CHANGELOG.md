@@ -15,7 +15,9 @@ All notable changes to `nuvek-core` are documented here. The format is based on
   characters becomes `****` alone. `mask::Rules` adds token prefixes of the caller's own
 - *(scrub)* `scrub::mask::stream` does the same for text that arrives in pieces, cut anywhere, within
   limits that the caller sets. Any value that can be hashed names a stream, and `cancel_all` forgets
-  every stream when nothing more will come for any of them
+  every stream when nothing more will come for any of them. Past about 65,000 refused streams at once,
+  each further one stays refused until `cancel_all`, and new streams are then refused by chance too:
+  about 1.8% of them after one million such streams, 84% after five million
 - *(scrub)* `scrub::mask::structured` does the same for JSON, which stays valid and keeps its spelling.
   Every string and number under a secret-sounding name or a credential header is masked, and escapes
   hide nothing. `true`, `false`, `null` and token counters such as `max_tokens` stay readable. A list

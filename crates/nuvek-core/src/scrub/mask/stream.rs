@@ -1519,7 +1519,8 @@ mod tests {
 
     #[test]
     fn a_key_without_its_beginning_is_withheld_by_default() {
-        for (count, width) in [(300, 64), (5000, 64), (300, 70), (5000, 70), (5000, 76)] {
+        let widths = [40, 48, 60, 64, 70, 76];
+        for (count, width) in widths.iter().flat_map(|&w| [(300, w), (5000, w)]) {
             let lines: String = (0..count).map(|n| wide(n, width) + "\n").collect();
             let text = format!("{lines}ab==\n{}\nnext\n", edge("END"));
             for size in [1, 7, 4096, text.len()] {
@@ -1631,8 +1632,10 @@ mod tests {
             let mut rng = Lcg(7);
             let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
             let mut line = || -> String {
-                let chars = (0..width).map(|_| alphabet.as_bytes()[rng.next(digits)]);
-                chars.map(char::from).collect()
+                let digest_end = if width == 44 { "=" } else { "" };
+                let chars =
+                    (digest_end.len()..width).map(|_| alphabet.as_bytes()[rng.next(digits)]);
+                chars.map(char::from).collect::<String>() + digest_end
             };
             for count in [1000, 2000] {
                 let text: String = (0..count).map(|_| line() + "\n").collect();

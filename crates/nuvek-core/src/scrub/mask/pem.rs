@@ -10,6 +10,7 @@ const END_WORD: &str = "END ";
 
 const MARKER_LIMIT: usize = 1024;
 const LEAST_BEGINNING: usize = 16;
+const MIN_WIDTH: usize = 40;
 const MAX_WIDTH: usize = 76;
 const MAX_BLANKS: usize = 64;
 const OVERLONG_LABEL: &str = "\n";
@@ -118,6 +119,7 @@ struct Line {
     upper: bool,
     lower: bool,
     beyond_hex: bool,
+    padded: bool,
 }
 
 impl Line {
@@ -127,6 +129,7 @@ impl Line {
         self.upper |= c.is_ascii_uppercase();
         self.lower |= c.is_ascii_lowercase();
         self.beyond_hex |= !c.is_ascii_hexdigit();
+        self.padded |= c == '=';
     }
 
     /// Returns whether the line can be a part of a key's first line.
@@ -136,7 +139,7 @@ impl Line {
 
     /// Returns whether the line has a width that keys are written in.
     fn is_full(&self) -> bool {
-        self.can_begin() && (self.len == 64 || (70..=MAX_WIDTH).contains(&self.len))
+        self.can_begin() && !self.padded && (MIN_WIDTH..=MAX_WIDTH).contains(&self.len)
     }
 }
 
@@ -159,7 +162,9 @@ impl Run {
             Self::First if line.is_full() => Some(Self::Full),
             Self::First => (line.len <= MAX_WIDTH).then_some(Self::Last),
             Self::Full if shorter => Some(Self::Last),
-            Self::Full => (line.len == before.len && line.beyond_hex).then_some(Self::Full),
+            Self::Full if line.len > before.len || !line.beyond_hex => None,
+            Self::Full if line.padded => Some(Self::Last),
+            Self::Full => Some(Self::Full),
             Self::Last => None,
         }
     }
@@ -592,6 +597,30 @@ mod tests {
                 for last in ["", "ab==\n", "ab\n"] {
                     let text = format!("{}{last}{}", &body[cut..], edge("END", "PRIVATE KEY"));
                     assert_eq!(redact(&text), PEM_MASK, "{width} {count} {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_beginning_is_masked_at_any_usual_width() {
+        let end = edge("END", "PRIVATE KEY");
+        for width in 40..=MAX_WIDTH {
+            let lines: Vec<String> = (0..4).map(|n| wide(n, width)).collect();
+            let padded = format!("{}==", wide(4, width - 2));
+            for newline in ["\n", "\r\n", "\\n"] {
+                for last in [
+                    String::new(),
+                    format!("ab=={newline}"),
+                    padded.clone() + newline,
+                ] {
+                    let body = lines.join(newline);
+                    let text = format!("cut {body}{newline}{last}{end}");
+                    assert_eq!(redact(&text), format!("cut {PEM_MASK}"), "{text}");
+                    let json = serde_json::json!({ "log": text }).to_string();
+                    let expected = serde_json::json!({ "log": format!("cut {PEM_MASK}") });
+                    let out = super::super::structured::redact_text(None, &json);
+                    assert_eq!(out, expected.to_string());
                 }
             }
         }
