@@ -4,7 +4,7 @@
 mod example;
 
 use base64::Engine;
-use nuvek_core::scrub::{redact, redact_config};
+use nuvek_core::scrub::{mask, redact, redact_config};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -92,6 +92,18 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("mysql password option", 0, 4),
     ("sshpass password option", 0, 4),
     ("wget password option", 0, 36),
+];
+
+const MASK_MISSES: &[(&str, usize)] = &[
+    ("azure storage key", 8),
+    ("cloudflare api token", 8),
+    ("spaced assignment", 32),
+    ("arrow assignment", 28),
+    ("json member", 32),
+    ("unquoted passphrase", 32),
+    ("curl user option", 16),
+    ("mysql password option", 16),
+    ("sshpass password option", 16),
 ];
 
 /// A small seeded generator (SplitMix64).
@@ -805,6 +817,63 @@ fn secret_remover_score() {
     assert!(
         failures.is_empty(),
         "the secret remover score got worse:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Returns what `mask::redact` leaves of a text, with its masks written as placeholders.
+fn masked(text: &str) -> String {
+    let out = mask::redact(text).replace("[REDACTED PEM BLOCK]", PLACEHOLDER);
+    let mut parts = out.split("****");
+    let mut rest = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let last_four = part.char_indices().nth(4).map_or(part.len(), |(at, _)| at);
+        rest.push_str(PLACEHOLDER);
+        rest.push_str(&part[last_four..]);
+    }
+    rest
+}
+
+#[test]
+fn mask_score() {
+    let mut report = String::from("\nfakes caught by mask::redact\n");
+    let mut failures = Vec::new();
+    let generated = kinds()
+        .into_iter()
+        .map(|(name, generate)| (name.to_string(), corpus(SEED, name, generate)));
+    let examples = rule_examples(SEED).into_iter();
+    for (name, fakes) in generated.chain(examples.map(|(name, f)| (format!("rule {name}"), f))) {
+        let mut count = 0;
+        for placed in &fakes {
+            let out = masked(&placed.text);
+            if caught(placed, &out) {
+                count += 1;
+            } else if caught(placed, &redact(&placed.text)) {
+                failures.push(format!("{name}: only redact catches {:?}", placed.text));
+            }
+        }
+        let _ = writeln!(report, "{name:<48}{:>6}{count:>8}", fakes.len());
+        let expected = MASK_MISSES
+            .iter()
+            .find(|(missed, _)| *missed == name)
+            .map_or(fakes.len(), |(_, caught)| *caught);
+        if count < expected {
+            failures.push(format!("{name}: caught {count}, baseline {expected}"));
+        }
+    }
+    let _ = writeln!(report, "\nordinary text changed");
+    for (category, samples) in ordinary(SEED) {
+        for text in samples {
+            let out = mask::redact(&text);
+            if out != text {
+                let _ = writeln!(report, "[{category}] {text:?} -> {out:?}");
+            }
+        }
+    }
+    println!("{report}");
+    assert!(
+        failures.is_empty(),
+        "the mask score got worse:\n{}",
         failures.join("\n")
     );
 }

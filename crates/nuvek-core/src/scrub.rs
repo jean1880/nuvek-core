@@ -47,6 +47,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod example;
+pub mod mask;
 mod rules;
 
 /// Upper bound on one `gitleaks` scan (30s), treated fail-closed on overrun.
@@ -78,6 +79,40 @@ struct KeyMarker<'a> {
 /// Where a secret lies in a text, and its kind.
 type Found = (std::ops::Range<usize>, &'static str);
 
+/// The private keys that have begun and not ended, counted by label.
+#[derive(Default)]
+struct OpenKeys {
+    counts: HashMap<String, usize>,
+}
+
+impl OpenKeys {
+    /// Returns whether every key has ended.
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// Adds a key that begins.
+    fn begin(&mut self, label: &str) {
+        if let Some(count) = self.counts.get_mut(label) {
+            *count += 1;
+        } else {
+            self.counts.insert(label.to_owned(), 1);
+        }
+    }
+
+    /// Takes away a key that ends, and returns whether that was the last one open.
+    fn end(&mut self, label: &str) -> bool {
+        let Some(count) = self.counts.get_mut(label) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(label);
+        }
+        self.counts.is_empty()
+    }
+}
+
 /// Returns each PEM private key, until every label it opened is closed or else to the end of the text.
 fn key_blocks(text: &str) -> Vec<Found> {
     let markers: Vec<KeyMarker> = KEY_MARKER_RE
@@ -92,21 +127,15 @@ fn key_blocks(text: &str) -> Vec<Found> {
         .collect();
     let mut blocks = Vec::new();
     let mut start = 0;
-    let mut unclosed: HashMap<&str, usize> = HashMap::new();
+    let mut unclosed = OpenKeys::default();
     for marker in &markers {
         if marker.begins {
             if unclosed.is_empty() {
                 start = marker.span.start;
             }
-            *unclosed.entry(marker.label).or_default() += 1;
-        } else if let Some(count) = unclosed.get_mut(marker.label) {
-            *count -= 1;
-            if *count == 0 {
-                unclosed.remove(marker.label);
-            }
-            if unclosed.is_empty() {
-                blocks.push((start..marker.span.end, PRIVATE_KEY));
-            }
+            unclosed.begin(marker.label);
+        } else if unclosed.end(marker.label) {
+            blocks.push((start..marker.span.end, PRIVATE_KEY));
         }
     }
     if !unclosed.is_empty() {

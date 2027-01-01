@@ -51,6 +51,8 @@ struct Entry {
     pattern: String,
     #[serde(default)]
     edge: Edge,
+    #[serde(default)]
+    short: Vec<String>,
     examples: Vec<String>,
 }
 
@@ -67,6 +69,11 @@ impl Entry {
         let usable = |k: &String| !k.is_empty() && k.is_ascii();
         if entry.keywords.is_empty() || !entry.keywords.iter().all(usable) {
             return Err(format!("{name}: keywords must be non-empty ASCII text"));
+        }
+        if !entry.short.iter().all(usable) {
+            return Err(format!(
+                "{name}: short prefixes must be non-empty ASCII text"
+            ));
         }
         if entry.examples.is_empty() {
             return Err(format!("{name}: it has no example"));
@@ -180,6 +187,7 @@ struct RuleSet {
     rules: Vec<Rule>,
     finders: Vec<Regex>,
     by_keyword: HashMap<String, Vec<usize>>,
+    short: Vec<String>,
 }
 
 impl RuleSet {
@@ -214,10 +222,12 @@ impl RuleSet {
                 Regex::new(&any.join("|")).map_err(|e| format!("the keywords: {e}"))
             })
             .collect::<Result<_, _>>()?;
+        let short = entries.iter().flat_map(|e| e.short.clone()).collect();
         Ok(Self {
             rules: entries.into_iter().map(Rule::new).collect(),
             finders,
             by_keyword,
+            short,
         })
     }
 
@@ -282,6 +292,11 @@ impl RuleSet {
 /// Returns every secret the rules find, in order and merged.
 pub(super) fn secrets(text: &str) -> Result<Vec<Found>, Malformed> {
     RULES.as_ref().ok_or(Malformed)?.secrets(text)
+}
+
+/// Returns the prefixes after which a few characters are enough where the last four stay readable.
+pub(super) fn short_prefixes() -> &'static [String] {
+    RULES.as_ref().map_or(&[], |rules| &rules.short)
 }
 
 /// True when the rules find a secret, or cannot be read.

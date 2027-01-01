@@ -6,6 +6,13 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- *(scrub)* `scrub::mask` removes secrets from text that a program shows or stores, leaving `****`
+  and the last four characters. Beside everything `redact` finds, it masks assignments,
+  command-line credentials, credential headers and URL passwords, and values kept under a
+  secret-sounding name. `mask::Rules` adds token prefixes of the caller's own
+
 ### Fixed
 
 - *(scrub)* say once on stderr when `gitleaks_clean` refuses text because the scanner could not run
