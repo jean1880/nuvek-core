@@ -1,10 +1,12 @@
+use super::arguments::{programs_in, Arguments};
 use super::pem::{Pem, PEM_MASK};
 use super::{
-    is_masked, is_name_byte, is_secret_name, is_sensitive_name, mask, reads_as_words, Rules,
-    COMMAND_HEADERS, MIN_SECRET_CHARS,
+    is_masked, is_name_byte, is_sensitive_name, looks_like_option, mask, reads_as_words, Rules,
+    COMMAND_HEADERS, MIN_SECRET_CHARS, PROGRAMS,
 };
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -205,7 +207,7 @@ impl<'a> Scanner<'a> {
 }
 
 /// Returns whether a word is a JSON number of any size.
-fn is_number(word: &str) -> bool {
+pub(super) fn is_number(word: &str) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let word = word.strip_prefix('-').unwrap_or(word);
     let (word, exponent) = match word.split_once(['e', 'E']) {
@@ -387,6 +389,11 @@ impl Kind {
     }
 }
 
+/// Returns whether a name is that of a number of tokens.
+pub(super) fn is_counter(name: &str) -> bool {
+    Kind::of(name) == Kind::Counter
+}
+
 /// Returns the words of a name in lower case, split at marks and at capitals.
 fn words_of(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];
@@ -410,12 +417,17 @@ fn words_of(name: &str) -> Vec<String> {
 
 /// The name that a value stands under, and what it says about the value.
 #[derive(Clone)]
-struct Name {
+pub(super) struct Name {
     text: Rc<str>,
     kind: Kind,
 }
 
 impl Name {
+    /// Returns whether everything under the name is a secret.
+    pub(super) fn is_secret(&self) -> bool {
+        self.kind == Kind::Secret
+    }
+
     fn new(text: &str) -> Self {
         Self {
             text: text.into(),
@@ -441,12 +453,42 @@ impl Name {
     }
 }
 
-/// An object or a list around the value being read, and the option before the next string of a list.
+/// An object or a list around the value being read, and the command it holds.
 struct Level {
     under: Option<Name>,
     name: Option<Name>,
     list: bool,
-    option: Option<Name>,
+    arguments: Arguments,
+}
+
+/// Returns the programs that the strings of each object name, by where the object starts.
+fn programs_by_object(text: &str) -> HashMap<usize, Vec<&'static str>> {
+    let mut found: HashMap<usize, Vec<&'static str>> = HashMap::new();
+    if !text.contains(r"\u") && !PROGRAMS.iter().any(|program| text.contains(program)) {
+        return found;
+    }
+    let mut scanner = Scanner::new(text);
+    let mut starts = Vec::new();
+    while let Ok(Some(token)) = scanner.next() {
+        let span = scanner.span.clone();
+        match token {
+            Token::Object | Token::Array => starts.push((span.start, token)),
+            Token::Close => drop(starts.pop()),
+            Token::Key | Token::Bare => {}
+            Token::Text => {
+                let Some(&(start, Token::Object)) = starts.last() else {
+                    continue;
+                };
+                for program in programs_in(&decode(&text[span.start + 1..span.end - 1])) {
+                    let programs = found.entry(start).or_default();
+                    if !programs.contains(&program) {
+                        programs.push(program);
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A name or value to mask.
@@ -454,7 +496,7 @@ struct Part<'a> {
     token: Token,
     text: &'a str,
     name: Option<&'a Name>,
-    option: Option<&'a mut Option<Name>>,
+    arguments: Option<&'a mut Arguments>,
 }
 
 /// Masks the names, the strings and, under a name that says it is a secret, the numbers of scanned JSON text.
@@ -464,6 +506,7 @@ fn walk(
     mut mask: impl FnMut(Part<'_>) -> String,
 ) -> Result<MaskedJson, Stop> {
     let mut scanner = Scanner::new(text);
+    let mut programs = programs_by_object(text);
     let mut levels: Vec<Level> = Vec::new();
     let mut masked = MaskedJson {
         text: String::with_capacity(text.len()),
@@ -487,17 +530,26 @@ fn walk(
                 continue;
             }
             Token::Object | Token::Array => {
+                let list = token == Token::Array;
+                let programs = match levels.last() {
+                    Some(level) if list && !level.list => level.arguments.programs.clone(),
+                    _ => programs.remove(&span.start).unwrap_or_default(),
+                };
                 levels.push(Level {
                     under: name.map(Name::nested),
                     name: None,
-                    list: token == Token::Array,
-                    option: None,
+                    list,
+                    arguments: Arguments::of(programs),
                 });
                 continue;
             }
             Token::Bare => {
-                let secret = name.as_ref().is_some_and(|name| name.kind == Kind::Secret);
-                if !secret || LITERALS.contains(&original) {
+                if LITERALS.contains(&original) {
+                    continue;
+                }
+                let level = levels.last_mut().filter(|level| level.list);
+                let due = level.is_some_and(|level| level.arguments.hides_number(original));
+                if !due && !name.as_ref().is_some_and(Name::is_secret) {
                     continue;
                 }
                 Cow::Borrowed(original)
@@ -512,7 +564,7 @@ fn walk(
             token,
             text: &read,
             name: name.as_ref().filter(|_| token != Token::Key),
-            option: level.map(|level| &mut level.option),
+            arguments: level.map(|level| &mut level.arguments),
         });
         if token == Token::Key {
             if let Some(level) = levels.last_mut() {
@@ -605,9 +657,10 @@ impl Rules {
         if token == Token::Key {
             return self.redact_plain(text);
         }
-        let secret = part.name.is_some_and(|name| name.kind == Kind::Secret);
-        match part.option {
-            Some(option) if !secret => self.redact_argument(option, part.name, text, within),
+        match part.arguments {
+            Some(arguments) if !part.name.is_some_and(Name::is_secret) => {
+                self.redact_argument(arguments, part.name, text, within)
+            }
             _ => self.redact_within(part.name, text, within),
         }
     }
@@ -615,7 +668,7 @@ impl Rules {
     /// Masks a string of a list, which may be an option or the value of the option before it.
     fn redact_argument(
         &self,
-        option: &mut Option<Name>,
+        arguments: &mut Arguments,
         parent: Option<&Name>,
         text: &str,
         within: usize,
@@ -623,28 +676,25 @@ impl Rules {
         let argument = split_argument(text);
         let named = argument.map(|(name, value)| (Name::new(name), value));
         let named = named.filter(|(name, _)| name.kind != Kind::Plain);
-        if let Some(before) = option.take() {
-            if !text.starts_with('-') || is_secret_name(&before.text) {
-                if let Some((name, None)) = named.filter(|_| text.starts_with("--")) {
-                    *option = Some(name);
-                }
-                return self.redact_setting(&before, text);
-            }
+        let before = arguments.option.take();
+        let masked = arguments.mask_next(self, text);
+        if let Some(before) = before.filter(|_| !looks_like_option(text)) {
+            return self.redact_setting(&before, &masked);
         }
         match named {
             Some((name, Some(value))) => {
                 let start = &text[..text.len() - value.len()];
-                if self.redact_leaf(parent, text).starts_with(start) {
-                    format!("{start}{}", self.redact_setting(&name, value))
-                } else {
-                    hide(text)
+                let shown = self.redact_leaf(parent, text).starts_with(start);
+                match masked.strip_prefix(start).filter(|_| shown) {
+                    Some(value) => format!("{start}{}", self.redact_setting(&name, value)),
+                    None => hide(text),
                 }
             }
             Some((name, None)) => {
-                *option = Some(name);
-                self.redact_within(parent, text, within)
+                arguments.option = Some(name);
+                self.redact_within(parent, &masked, within)
             }
-            None => self.redact_within(parent, text, within),
+            None => self.redact_within(parent, &masked, within),
         }
     }
 
@@ -887,7 +937,7 @@ mod tests {
             ),
             (
                 r#"["--password","--token","abc"]"#,
-                r#"["--password","****","****"]"#,
+                r#"["--password","--token","****"]"#,
             ),
             (
                 r#"["--max-tokens","4096","PASSWORD=abc","--pin","1234","a=b"]"#,
@@ -904,7 +954,7 @@ mod tests {
             ),
             (
                 r#"["--password","--verbose","words here"]"#,
-                r#"["--password","****bose","words here"]"#,
+                r#"["--password","--verbose","words here"]"#,
             ),
         ] {
             assert_eq!(clean(text), expected);
@@ -1232,7 +1282,14 @@ mod tests {
             let depth = bytes / 5;
             format!("[\"[\\u0022{}\\u0022]\"]", r"\u005c".repeat(depth))
         };
-        let shapes: [(&str, &dyn Fn(usize) -> String); 12] = [
+        let shapes: [(&str, &dyn Fn(usize) -> String); 16] = [
+            ("commands", &|n| list("\"curl\",\"-u\",\"a:b\",", n)),
+            ("marks", &|n| list("\"=\",\"key\",\":\",", n)),
+            ("headers", &|n| list("\"cookie:\",\"bearer\",", n)),
+            ("lists of a command", &|n| {
+                let lists = "\"a\":[\"-b\",\"a=b\"],".repeat(n / 17);
+                format!("{{{lists}\"c\":\"curl wget mysql\"}}")
+            }),
             ("empty strings", &|n| list("\"\",", n)),
             ("short strings", &|n| list("\"a\",", n)),
             ("options", &|n| list("\"--key\",\"a\",", n)),

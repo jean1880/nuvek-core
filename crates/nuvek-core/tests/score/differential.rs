@@ -1,6 +1,7 @@
 use super::*;
 use nuvek_core::scrub::mask::structured::redact_text;
 use regex::Regex;
+use std::ops::Range;
 
 const WINDOW: usize = 8;
 
@@ -13,11 +14,47 @@ struct Exception {
 
 /// Returns where the base64 lines start that `mask` takes for the last part of a private key.
 fn start_of_key_tail(found: &str) -> Option<usize> {
-    let tail = r"(?:[A-Za-z0-9+/=]{16,}(?:[\r\n]|\\[rn])(?:[A-Za-z0-9+/=]*(?:[\r\n]|\\[rn])+[ \t]*|[ \t]+)*)?[A-Za-z0-9+/=]*-----END";
-    let tail = Regex::new(tail).expect("a valid shape");
-    tail.find(found)
-        .map(|tail| tail.start())
-        .filter(|start| *start > 0)
+    let parts = Regex::new(r"(\\[rn]|[\r\n])|([ \t]+)|[A-Za-z0-9+/=]+").expect("a valid shape");
+    let text = &found[..found.find("-----END")?];
+    let (mut lines, mut line): (Vec<Range<usize>>, _) = (Vec::new(), 0..0);
+    for part in parts.captures_iter(text) {
+        let span = part.get(0)?.range();
+        if part.get(1).is_some() {
+            lines.extend(Some(line).filter(|line| !line.is_empty()));
+            line = span.end..span.end;
+        } else if part.get(2).is_none() {
+            line = span;
+        } else {
+            if !line.is_empty() {
+                lines.clear();
+            }
+            line = span.end..span.end;
+        }
+    }
+    let body = |start: &usize| ends_a_key(lines[*start..].iter().map(|line| &text[line.clone()]));
+    let first = (0..lines.len()).find(body).map(|first| &lines[first]);
+    Some(first.unwrap_or(&line).start).filter(|start| *start > 0)
+}
+
+/// Returns whether lines can be the end of a key: a part of a line, full lines and a last one.
+fn ends_a_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    let has = |line: &str, kind: fn(&char) -> bool| line.chars().any(|c| kind(&c));
+    let mixed = |line: &str| {
+        let hex = line.chars().all(|c| c.is_ascii_hexdigit());
+        !hex && has(line, char::is_ascii_uppercase) && has(line, char::is_ascii_lowercase)
+    };
+    let lines: Vec<&str> = lines.collect();
+    let (first, rest) = lines.split_first().expect("a line");
+    let (last, full) = match rest.split_last() {
+        None => ("", rest),
+        Some((last, full)) => (*last, full),
+    };
+    let width = full.first().map_or(76, |line| line.len());
+    first.len() >= 16
+        && mixed(first)
+        && matches!(width, 64 | 70..=76)
+        && full.iter().all(|line| line.len() == width && mixed(line))
+        && last.len() <= width
 }
 
 /// Returns every deliberate exception, each of which has a shape that ordinary words have too.
@@ -25,8 +62,22 @@ fn exceptions() -> [Exception; 4] {
     [
         Exception {
             name: "sk- inside a longer word",
-            shape: "[0-9_-]sk-",
-            broken_at: |_| Some(2),
+            shape: "[0-9_-]sk-[A-Za-z0-9_-]{20,}",
+            broken_at: |found| {
+                let vendor = ["proj-", "ant-", "admin-", "svcacct-", "or-v1-"]
+                    .iter()
+                    .any(|vendor| {
+                        found[4..].starts_with(vendor) && found.len() >= 24 + vendor.len()
+                    });
+                let random = found[1..].split(['-', '_']).any(|part| {
+                    let has = |kind: fn(u8) -> bool| part.bytes().any(kind);
+                    part.len() >= 12
+                        && has(|b| b.is_ascii_digit())
+                        && has(|b| b.is_ascii_uppercase())
+                        && has(|b| b.is_ascii_lowercase())
+                });
+                (!vendor && !random).then_some(2)
+            },
         },
         Exception {
             name: "a Slack prefix before words",

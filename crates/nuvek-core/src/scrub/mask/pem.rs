@@ -9,7 +9,9 @@ const BEGIN_WORD: &str = "BEGIN ";
 const END_WORD: &str = "END ";
 
 const MARKER_LIMIT: usize = 1024;
-const FULL_LINE: usize = 16;
+const LEAST_BEGINNING: usize = 16;
+const MAX_WIDTH: usize = 76;
+const MAX_BLANKS: usize = 64;
 const OVERLONG_LABEL: &str = "\n";
 
 const PUBLIC_LABELS: &[&str] = &[
@@ -109,19 +111,96 @@ fn is_body(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
 }
 
+/// What a line of base64 is made of.
+#[derive(Debug, Clone, Copy, Default)]
+struct Line {
+    len: usize,
+    upper: bool,
+    lower: bool,
+    beyond_hex: bool,
+}
+
+impl Line {
+    /// Adds a character of base64.
+    fn add(&mut self, c: char) {
+        self.len += 1;
+        self.upper |= c.is_ascii_uppercase();
+        self.lower |= c.is_ascii_lowercase();
+        self.beyond_hex |= !c.is_ascii_hexdigit();
+    }
+
+    /// Returns whether the line can be a part of a key's first line.
+    fn can_begin(&self) -> bool {
+        self.len >= LEAST_BEGINNING && self.upper && self.lower && self.beyond_hex
+    }
+
+    /// Returns whether the line has a width that keys are written in.
+    fn is_full(&self) -> bool {
+        self.can_begin() && (self.len == 64 || (70..=MAX_WIDTH).contains(&self.len))
+    }
+}
+
+/// Which lines of a key's body the lines held back can be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Run {
+    #[default]
+    Nothing,
+    First,
+    Full,
+    Last,
+}
+
+impl Run {
+    /// Returns what the lines can be with one more, or nothing if they are no body.
+    fn with(self, before: Line, line: Line) -> Option<Self> {
+        let shorter = line.len < before.len;
+        match self {
+            Self::Nothing => line.can_begin().then_some(Self::First),
+            Self::First if line.is_full() => Some(Self::Full),
+            Self::First => (line.len <= MAX_WIDTH).then_some(Self::Last),
+            Self::Full if shorter => Some(Self::Last),
+            Self::Full => (line.len == before.len && line.beyond_hex).then_some(Self::Full),
+            Self::Last => None,
+        }
+    }
+}
+
 /// The base64 lines held back in case the END line of a private key follows them.
 #[derive(Default)]
 struct Body {
-    line: usize,
-    lines: bool,
+    run: Run,
+    earlier: Line,
+    earlier_at: usize,
+    before: Line,
+    before_at: usize,
+    line: Line,
+    line_at: usize,
+    blanks: usize,
     escape: bool,
+    dropped: bool,
 }
 
 impl Body {
     /// Returns whether a line of base64 has just ended.
     fn at_line_start(&self) -> bool {
-        self.lines && self.line == 0 && !self.escape
+        self.run != Run::Nothing && self.line.len == 0 && !self.escape
     }
+}
+
+/// Base64 lines dropped for want of room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Dropped {
+    pub(super) bytes: usize,
+    pub(super) again: bool,
+    pub(super) whole_lines: bool,
+}
+
+/// Masks the PEM blocks in a whole text.
+pub(super) fn without_keys(text: &str) -> String {
+    let mut pem = Pem::default();
+    let mut out = pem.pass(text);
+    out.push_str(&pem.finish());
+    out
 }
 
 /// Masks PEM blocks in text that arrives one character at a time.
@@ -180,8 +259,8 @@ impl Pem {
     pub(super) fn is_idle(&self) -> bool {
         self.state == State::Outside
             && self.held.is_empty()
-            && !self.body.lines
-            && self.body.line == 0
+            && self.body.run == Run::Nothing
+            && self.body.line.len == 0
     }
 
     /// Returns whether a private key has begun and not ended.
@@ -189,15 +268,24 @@ impl Pem {
         !self.open.is_empty()
     }
 
-    /// Drops the base64 lines held back, but not a marker after them, and returns their length.
-    pub(super) fn drop_body(&mut self) -> usize {
-        if self.state != State::Outside {
-            return 0;
-        }
+    /// Drops the base64 lines held back, but not a marker after them.
+    pub(super) fn drop_body(&mut self) -> Dropped {
         let end = self.marker.unwrap_or(self.held.len());
+        if self.state != State::Outside || end == 0 {
+            return Dropped::default();
+        }
+        let dropped = Dropped {
+            bytes: end,
+            again: self.body.dropped,
+            whole_lines: self.held[..end].ends_with(['\n', '\r']),
+        };
         self.held = self.held[end..].to_owned();
         self.marker = self.marker.map(|_| 0);
-        end
+        self.body.dropped = true;
+        self.body.earlier_at = 0;
+        self.body.before_at = 0;
+        self.body.line_at = 0;
+        dropped
     }
 
     /// Gives back memory, keeping room for `spare` more bytes.
@@ -292,31 +380,74 @@ impl Pem {
             'n' | 'r' => self.body.escape,
             _ => false,
         };
-        let held = self.body.line > 0 || self.body.lines;
+        let held = self.body.line.len > 0 || self.body.run != Run::Nothing;
         if ends_line {
-            let line = std::mem::take(&mut self.body.line);
             self.held.push(c);
             self.body.escape = false;
-            self.body.lines |= line >= FULL_LINE;
-            if !self.body.lines {
-                self.release(out);
-            }
+            self.end_line(out);
         } else if is_body(c) && !self.body.escape {
-            self.held.push(c);
-            self.body.line += 1;
+            self.begin_line(c);
         } else if c == '\\' && held && !self.body.escape {
             self.held.push(c);
             self.body.escape = true;
         } else if matches!(c, ' ' | '\t') && self.body.at_line_start() {
             self.held.push(c);
+            self.blank(out);
         } else {
             self.release(out);
             if is_body(c) {
-                self.held.push(c);
-                self.body.line = 1;
+                self.begin_line(c);
             } else {
                 out.push(c);
             }
+        }
+    }
+
+    /// Holds a character of base64, which may be the first of its line.
+    fn begin_line(&mut self, c: char) {
+        if self.body.line.len == 0 {
+            self.body.line_at = self.held.len();
+            self.body.blanks = 0;
+        }
+        self.held.push(c);
+        self.body.line.add(c);
+    }
+
+    /// Counts a blank between two lines held back, and releases them if there are too many.
+    fn blank(&mut self, out: &mut String) {
+        self.body.blanks += 1;
+        if self.body.run == Run::Nothing || self.body.blanks > MAX_BLANKS {
+            self.release(out);
+        }
+    }
+
+    /// Ends a line, and releases the lines that it shows to be no part of a key's body.
+    fn end_line(&mut self, out: &mut String) {
+        let line = std::mem::take(&mut self.body.line);
+        if line.len == 0 {
+            return self.blank(out);
+        }
+        loop {
+            let body = &mut self.body;
+            if let Some(run) = body.run.with(body.before, line) {
+                body.run = run;
+                (body.earlier, body.earlier_at) = (body.before, body.before_at);
+                (body.before, body.before_at) = (line, body.line_at);
+                return;
+            }
+            let full = body.before.is_full() && line.len <= body.before.len;
+            let (run, at) = match body.run {
+                Run::Nothing => return self.release(out),
+                Run::Last if full && body.earlier.can_begin() => (Run::Full, body.earlier_at),
+                Run::Full | Run::Last if body.before.can_begin() => (Run::First, body.before_at),
+                _ => (Run::Nothing, body.line_at),
+            };
+            body.run = run;
+            body.dropped = false;
+            body.earlier_at = 0;
+            body.before_at = body.before_at.saturating_sub(at);
+            body.line_at -= at;
+            out.extend(self.held.drain(..at));
         }
     }
 
@@ -334,7 +465,7 @@ impl Pem {
         if dashes > 0 {
             self.marker = Some(0);
         } else {
-            self.body.line = keep;
+            self.held.chars().for_each(|c| self.body.line.add(c));
         }
     }
 
@@ -387,7 +518,13 @@ mod tests {
 
     /// Returns a made-up line of base64 that no other number gives.
     fn line(n: usize) -> String {
-        format!("{n:04}{}", "MIIEow+/".repeat(5))
+        wide(n, 64)
+    }
+
+    /// Returns a made-up line of base64 of some width.
+    fn wide(n: usize, width: usize) -> String {
+        let line = format!("{n:04}{}", "MIIEow+/".repeat(width / 8 + 1));
+        line[..width].to_owned()
     }
 
     #[test]
@@ -448,11 +585,50 @@ mod tests {
 
     #[test]
     fn a_key_without_its_beginning_is_masked_however_long() {
-        for (width, count) in [(64, 300), (64, 5000), (20_000, 1), (70_000, 2)] {
-            let body = format!("{}\n", "A".repeat(width)).repeat(count);
-            let text = format!("{body}{}", edge("END", "PRIVATE KEY"));
-            assert_eq!(redact(&text), PEM_MASK, "{width} {count}");
+        for (width, count) in [(64, 300), (64, 5000), (70, 300), (76, 5000), (20_000, 1)] {
+            let body: String = (0..count).map(|n| wide(n, width) + "\n").collect();
             assert_eq!(redact(&body), body);
+            for cut in [0, 30, width - 16] {
+                for last in ["", "ab==\n", "ab\n"] {
+                    let text = format!("{}{last}{}", &body[cut..], edge("END", "PRIVATE KEY"));
+                    assert_eq!(redact(&text), PEM_MASK, "{width} {count} {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_glued_to_the_first_line_of_a_key_hides_none_of_it() {
+        let end = edge("END", "PRIVATE KEY");
+        let body = format!("{}\n{}\n{}\nab==\n{end}", line(2), line(3), line(4));
+        for above in ["".to_owned(), format!("{}\n", line(1))] {
+            for word in ["key=", "password", "n", "a_long_word_before_it"] {
+                let out = redact(&format!("{above}{word}{body}"));
+                for n in 2..5 {
+                    assert!(!out.contains(&line(n)), "{out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lines_that_cannot_be_the_body_of_a_key_stay_before_its_end() {
+        let end = edge("END", "PRIVATE KEY");
+        let hex = "0123456789abcdef".repeat(4);
+        for above in [
+            hex.clone(),
+            format!("{hex}\n{hex}\n{hex}"),
+            hex.to_uppercase(),
+            "A-word\nshort".to_owned(),
+            format!("{}\n{}", line(1), wide(2, 88)),
+            format!("{}\nab==\n{}\n{}", line(1), line(2), wide(3, 40)),
+        ] {
+            let text = format!("{above}\n\n{}\n{}\n{end}", line(4), line(5));
+            let out = redact(&text);
+            let first = above.lines().next().unwrap_or_default();
+            assert!(out.starts_with(first), "{text}\n{out}");
+            assert!(out.ends_with(PEM_MASK), "{out}");
+            assert!(!out.contains(&line(4)) && !out.contains(&line(5)), "{out}");
         }
     }
 

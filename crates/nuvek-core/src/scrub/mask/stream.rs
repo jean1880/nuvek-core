@@ -17,6 +17,8 @@ const PIECE_BYTES: usize = 4096;
 const SPARE_BYTES: usize = 64;
 
 const MORE_REFUSED: usize = 64 * 1024;
+const FILTER_WORDS: usize = 128 * 1024;
+const FILTER_PROBES: u64 = 6;
 
 const LONG_LINE: usize = 4096;
 const JUDGE_SHARE: usize = 32;
@@ -189,10 +191,19 @@ impl Stream {
         }
         if self.retained() > budget {
             let dropped = self.pem.drop_body();
-            p.withheld_bytes += dropped;
-            if dropped > 0 && !self.discarding {
-                notice(p);
-                self.discarding = true;
+            p.withheld_bytes += dropped.bytes;
+            if dropped.bytes > 0 {
+                if !dropped.again && !self.discarding {
+                    notice(p);
+                }
+                if dropped.whole_lines {
+                    self.reset_line();
+                } else {
+                    self.discarding = true;
+                }
+                if dropped.whole_lines && !dropped.again {
+                    p.text.push('\n');
+                }
             }
         }
         if self.retained() > budget {
@@ -351,12 +362,49 @@ fn decode(mut carry: Vec<u8>, bytes: &[u8]) -> (String, Vec<u8>) {
     }
 }
 
+/// The streams that lost text: some by id, and any number more in a filter that never misses one.
+#[derive(Default)]
+struct Refused {
+    ids: HashSet<Id>,
+    filter: Vec<u64>,
+}
+
+impl Refused {
+    /// Returns the places of an id in the filter.
+    fn places([a, b]: Id) -> impl Iterator<Item = (usize, u64)> {
+        (0..FILTER_PROBES).map(move |n| {
+            let bit = a.wrapping_add(n.wrapping_mul(b | 1)) % (FILTER_WORDS as u64 * 64);
+            ((bit / 64) as usize, 1 << (bit % 64))
+        })
+    }
+
+    /// Returns whether a stream lost text, or may have.
+    fn contains(&self, id: Id) -> bool {
+        let filtered = || Self::places(id).all(|(word, bit)| self.filter[word] & bit != 0);
+        self.ids.contains(&id) || (!self.filter.is_empty() && filtered())
+    }
+
+    /// Adds a stream, to the filter if there are `most` ids.
+    fn insert(&mut self, id: Id, most: usize) {
+        if self.contains(id) {
+            return;
+        }
+        if self.ids.len() < most {
+            self.ids.insert(id);
+            return;
+        }
+        self.filter.resize(FILTER_WORDS, 0);
+        for (word, bit) in Self::places(id) {
+            self.filter[word] |= bit;
+        }
+    }
+}
+
 /// Publishes streamed text per stream, each known by a key of the caller's own.
 pub struct StreamSanitiser {
     rules: Rules,
     streams: HashMap<Id, Stream>,
-    refused: HashSet<Id>,
-    overrun: bool,
+    refused: Refused,
     seeds: (RandomState, RandomState),
     limits: Limits,
     retained: usize,
@@ -393,8 +441,7 @@ impl StreamSanitiser {
         Self {
             rules,
             streams: HashMap::new(),
-            refused: HashSet::new(),
-            overrun: false,
+            refused: Refused::default(),
             seeds: (RandomState::new(), RandomState::new()),
             limits,
             retained: 0,
@@ -417,17 +464,13 @@ impl StreamSanitiser {
 
     /// Returns whether so many streams are refused that new ones are refused without a notice.
     pub fn saturated(&self) -> bool {
-        self.overrun || self.refused.len() > self.limits.max_streams
+        self.refused.ids.len() > self.limits.max_streams
     }
 
-    /// Refuses a stream until it is finished or cancelled.
+    /// Refuses a stream until it ends, or past 65,536 such streams until all are cancelled together.
     fn refuse(&mut self, id: Id) {
         let most = self.limits.max_streams.saturating_add(MORE_REFUSED);
-        if self.refused.len() < most {
-            self.refused.insert(id);
-        } else if !self.refused.contains(&id) {
-            self.overrun = true;
-        }
+        self.refused.insert(id, most);
     }
 
     /// Runs `f` on a stream within its byte budget.
@@ -444,7 +487,7 @@ impl StreamSanitiser {
         let existing = self.streams.remove(&id);
         let had = existing.is_some();
         let full = self.streams.len() >= self.limits.max_streams;
-        if !had && (self.overrun || self.refused.contains(&id) || (full && self.saturated())) {
+        if !had && (self.refused.contains(id) || (full && self.saturated())) {
             p.withheld_bytes += input_len;
             self.refuse(id);
             return;
@@ -502,7 +545,7 @@ impl StreamSanitiser {
     pub fn finish(&mut self, key: &(impl Hash + ?Sized)) -> Published {
         let mut p = Published::default();
         let id = self.id(key);
-        if self.refused.remove(&id) {
+        if self.refused.ids.remove(&id) {
             return p;
         }
         if let Some(stream) = self.take(id) {
@@ -515,17 +558,24 @@ impl StreamSanitiser {
     pub fn cancel(&mut self, key: &(impl Hash + ?Sized)) -> Published {
         let mut p = Published::default();
         let id = self.id(key);
-        self.refused.remove(&id);
+        self.refused.ids.remove(&id);
         if let Some(stream) = self.take(id) {
             p.withheld_bytes = stream.uncertain();
         }
         p
     }
 
+    /// Abandons and forgets every stream, for a caller that sends nothing more for any of them.
+    pub fn cancel_all(&mut self) {
+        self.streams.clear();
+        self.refused = Refused::default();
+        self.retained = 0;
+    }
+
     /// Replaces `key`'s stream with a provider's snapshot.
     pub fn replace_snapshot(&mut self, key: &(impl Hash + ?Sized), full_text: &str) -> Published {
         let id = self.id(key);
-        self.refused.remove(&id);
+        self.refused.ids.remove(&id);
         self.take(id);
         let mut p = self.push(key, full_text);
         p.replace = true;
@@ -1322,7 +1372,12 @@ mod tests {
         let mut other = huge();
         other.generation = 1;
         assert!(s.push(&other, "ghp_def").overflowed);
-        let stored: Vec<Id> = s.streams.keys().chain(s.refused.iter()).copied().collect();
+        let stored: Vec<Id> = s
+            .streams
+            .keys()
+            .chain(s.refused.ids.iter())
+            .copied()
+            .collect();
         assert_eq!(stored, [s.id(&huge()), s.id(&other)]);
         let p = s.push(&other, "ghijklmnopqrstuvwxyz0123\n");
         assert_eq!((p.text.as_str(), p.withheld_bytes), ("", 25));
@@ -1437,7 +1492,13 @@ mod tests {
 
     /// Returns a made-up line of base64 that no other number gives.
     fn body(n: usize) -> String {
-        format!("{n:04}{}", "MIIEow+/".repeat(5))
+        wide(n, 64)
+    }
+
+    /// Returns a made-up line of base64 of some width.
+    fn wide(n: usize, width: usize) -> String {
+        let line = format!("{n:04}{}", "MIIEow+/".repeat(10));
+        line[..width].to_owned()
     }
 
     #[test]
@@ -1458,12 +1519,9 @@ mod tests {
 
     #[test]
     fn a_key_without_its_beginning_is_withheld_by_default() {
-        for count in [300, 5000] {
-            let text = format!(
-                "{}{}\nnext\n",
-                format!("{}\n", "A".repeat(64)).repeat(count),
-                edge("END")
-            );
+        for (count, width) in [(300, 64), (5000, 64), (300, 70), (5000, 70), (5000, 76)] {
+            let lines: String = (0..count).map(|n| wide(n, width) + "\n").collect();
+            let text = format!("{lines}ab==\n{}\nnext\n", edge("END"));
             for size in [1, 7, 4096, text.len()] {
                 let mut s = StreamSanitiser::default();
                 let mut out = String::new();
@@ -1474,7 +1532,7 @@ mod tests {
                     out.push_str(&p.text);
                 }
                 out.push_str(&s.finish(&sk(0)).text);
-                assert!(!out.contains("AAAA"), "{count} by {size}");
+                assert!(!out.contains("MIIE"), "{count} by {size}");
                 assert!(out.ends_with("\nnext\n"), "{count} by {size}: {out:?}");
                 assert_eq!(noticed, count == 5000, "{count} by {size}");
                 if !noticed {
@@ -1521,6 +1579,86 @@ mod tests {
         }
         assert!(!s.saturated());
         assert_eq!(s.push(&sk(1), "fresh\n").text, "fresh\n");
+    }
+
+    #[test]
+    fn new_streams_are_shown_again_after_any_number_of_refusals() {
+        let mut s = StreamSanitiser::new(Limits {
+            max_streams: 1,
+            ..Limits::default()
+        });
+        let refused = MORE_REFUSED as u64 + 3000;
+        s.push(&0, "ghp_abcd");
+        for key in 1..refused {
+            assert!(!s.push(&key, "ghp_abcd").text.contains("abcd"));
+        }
+        assert!(s.saturated());
+        for key in (0..MORE_REFUSED as u64).step_by(2) {
+            s.cancel(&key);
+        }
+        for key in (1..refused).filter(|key| key % 2 == 1 || *key >= MORE_REFUSED as u64) {
+            assert_eq!(s.push(&key, "efghijklmnop tail\n").text, "", "{key}");
+        }
+        for key in 0..refused {
+            s.cancel(&key);
+        }
+        assert!(!s.saturated());
+        let fresh = refused..refused + 1000;
+        let shown = fresh.filter(|key| s.push(key, "fresh\n").text == "fresh\n");
+        assert!(shown.count() > 990);
+        s.cancel_all();
+        for key in 0..refused {
+            assert_eq!(s.push(&key, "fresh\n").text, "fresh\n");
+        }
+        assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
+    }
+
+    /// Feeds a text in chunks and returns what was shown, and how much of it before the end.
+    fn shown(text: &str, size: usize) -> (String, usize) {
+        let mut s = StreamSanitiser::default();
+        let mut out = String::new();
+        for chunk in text.as_bytes().chunks(size) {
+            out.push_str(&s.push_bytes(&sk(0), chunk).text);
+        }
+        let before_the_end = out.len();
+        out.push_str(&s.finish(&sk(0)).text);
+        (out, before_the_end)
+    }
+
+    #[test]
+    fn long_runs_of_hashes_are_shown_as_they_come() {
+        for (width, digits) in [(40, 16), (64, 16), (44, 62), (88, 62)] {
+            let mut rng = Lcg(7);
+            let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            let mut line = || -> String {
+                let chars = (0..width).map(|_| alphabet.as_bytes()[rng.next(digits)]);
+                chars.map(char::from).collect()
+            };
+            for count in [1000, 2000] {
+                let text: String = (0..count).map(|_| line() + "\n").collect();
+                for size in [1, 4096, text.len()] {
+                    let (out, before_the_end) = shown(&text, size);
+                    assert!(out == text, "{width} {digits} by {size}");
+                    assert!(before_the_end + 4 * width > text.len(), "{before_the_end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_goes_on_after_base64_that_is_no_key() {
+        let encoded: String = (0..3000).map(|n| wide(n, 76) + "\n").collect();
+        for end in ["ab==\n", ""] {
+            let text = format!("$ base64 file\n{encoded}{end}$ next\nlast words\n");
+            for size in [1, 7, 4096, text.len()] {
+                let (out, _) = shown(&text, size);
+                assert!(out.starts_with("$ base64 file\n"), "{size}");
+                assert!(out.ends_with("$ next\nlast words\n"), "{size}");
+                assert_eq!(out.matches(WITHHELD_NOTICE).count(), 1, "{size}");
+            }
+        }
+        let text = format!("{}$ next\n", &encoded[..77 * 500]);
+        assert!(shown(&text, 4096).0 == text);
     }
 
     #[test]

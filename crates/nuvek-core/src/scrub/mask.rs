@@ -2,11 +2,12 @@ use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod arguments;
 mod pem;
 pub mod stream;
 pub mod structured;
 
-use pem::{Pem, PEM_MASK};
+use pem::{without_keys, PEM_MASK};
 
 const SHORT_TOKEN_CHARS: usize = 12;
 const MIN_JWT_BYTES: usize = 20;
@@ -71,12 +72,10 @@ impl Rules {
         Ok(self)
     }
 
-    /// Masks every secret in a text.
+    /// Masks every secret in a text, reading each line, which `\n` or a bare `\r` ends, on its own.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        let mut pem = Pem::default();
-        let mut without_pem = pem.pass(text);
-        without_pem.push_str(&pem.finish());
+        let without_pem = without_keys(text);
         let mut out = String::with_capacity(without_pem.len());
         for line in without_pem.split_inclusive(LINE_ENDS) {
             let text = line.trim_end_matches(LINE_ENDS);
@@ -121,7 +120,7 @@ impl Rules {
     }
 }
 
-/// Masks every secret in a text by the built-in rules.
+/// Masks every secret in a text by the built-in rules, reading each line, which `\n` or a bare `\r` ends, on its own.
 #[must_use]
 pub fn redact(text: &str) -> String {
     Rules::default().redact(text)
@@ -145,15 +144,21 @@ fn redact_line(rules: &Rules, line: &str) -> (String, bool) {
         return (String::new(), false);
     }
     let mut edits = Vec::new();
-    let mut open = find_tokens(rules, line, &mut edits);
-    open |= find_auth_schemes(line, &mut edits);
-    open |= find_url_credentials(line, &mut edits);
-    open |= find_flag_values(line, &mut edits);
-    open |= find_header_values(line, &mut edits);
-    open |= find_credential_options(line, &mut edits);
-    open |= find_assignments(line, &mut edits);
-    open |= find_cut_tokens(line, &mut edits);
+    let open = find_secrets(rules, line, &mut edits);
     (apply_edits(line, edits), open)
+}
+
+/// Finds every secret in a line and reports whether a decision reached the end of the line.
+fn find_secrets(rules: &Rules, line: &str, edits: &mut Vec<Edit>) -> bool {
+    let mut open = find_tokens(rules, line, edits);
+    open |= find_auth_schemes(line, edits);
+    open |= find_url_credentials(line, edits);
+    open |= find_flag_values(line, edits);
+    open |= find_header_values(line, edits);
+    open |= find_credential_options(line, edits);
+    open |= find_assignments(line, edits);
+    open |= find_cut_tokens(line, edits);
+    open
 }
 
 /// A secret that a rule found in a line, and the mask to write for it.
@@ -446,6 +451,17 @@ thread_local! {
 
 const COMMAND_SEPARATORS: &[&str] = &["|", "||", "&&", ";", "&"];
 
+const PROGRAMS: &[&str] = &["curl", "wget", "mysql", "mariadb", "mysqldump", "sshpass"];
+
+/// Returns the program that a shell word runs, if its options may carry credentials.
+fn known_program(word: &str) -> Option<&'static str> {
+    let program = word.rsplit([';', '|', '&', '(', '`', '/']).next();
+    PROGRAMS
+        .iter()
+        .copied()
+        .find(|known| Some(*known) == program)
+}
+
 /// Finds the credentials that command-line options carry.
 fn find_credential_options(line: &str, edits: &mut Vec<Edit>) -> bool {
     let mut open = false;
@@ -463,17 +479,9 @@ fn find_credential_options(line: &str, edits: &mut Vec<Edit>) -> bool {
     }
     let mut read: Vec<(&str, usize)> = Vec::new();
     for (p, program) in words.iter().enumerate() {
-        let program = program
-            .rsplit([';', '|', '&', '(', '`'])
-            .next()
-            .unwrap_or(program);
-        let name = program.rsplit('/').next().unwrap_or(program);
-        if !matches!(
-            name,
-            "curl" | "wget" | "mysql" | "mariadb" | "mysqldump" | "sshpass"
-        ) {
+        let Some(name) = known_program(program) else {
             continue;
-        }
+        };
         let end = command_end[p + 1];
         if read.last().is_some_and(|&(_, e)| e != end) {
             read.clear();
@@ -725,6 +733,27 @@ fn find_url_credentials(line: &str, edits: &mut Vec<Edit>) -> bool {
     open
 }
 
+/// Returns whether an argument reads as an option such as `-x`, `--word` or `--word=value`.
+fn looks_like_option(argument: &str) -> bool {
+    let Some(name) = argument.strip_prefix("--") else {
+        return argument.len() == 2 && argument.starts_with('-');
+    };
+    let name = name.split_once('=').map_or(name, |(name, _)| name);
+    let short = |part: &str| {
+        let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        let plain = letters.bytes().all(|b| b.is_ascii_lowercase());
+        part.len() <= 6 && !letters.is_empty() && plain
+    };
+    let mut parts = name.split(['-', '_', '.']);
+    parts.all(|part| short(part) || (!part.is_empty() && reads_as_words(part)))
+}
+
+/// Returns whether a value is a plain number under the name of a counter.
+fn is_count(name: &str, value: &str) -> bool {
+    let value = value.trim_end_matches(['}', ']', ')']);
+    structured::is_number(value) && structured::is_counter(name)
+}
+
 /// Finds the value of a space-separated sensitive flag.
 fn find_flag_values(line: &str, edits: &mut Vec<Edit>) -> bool {
     let bytes = line.as_bytes();
@@ -754,8 +783,10 @@ fn find_flag_values(line: &str, edits: &mut Vec<Edit>) -> bool {
         let (value_start, value_end) = value_span(bytes, name_end, blank);
         open |= value_end == bytes.len();
         let value = &line[value_start..value_end];
-        let option = value.starts_with("--");
-        if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) && !option {
+        let option = looks_like_option(value);
+        let counted = is_count(&line[name_start..name_end], &line[neutral..value_end]);
+        let long = value.chars().count() >= MIN_SECRET_CHARS;
+        if long && !is_masked(value) && !option && !counted {
             edits.push(Edit {
                 start: value_start,
                 end: value_end,
@@ -1052,7 +1083,8 @@ fn find_assignments(line: &str, edits: &mut Vec<Edit>) -> bool {
         };
         open |= value_end == len || (yaml && line[value_end..].trim().is_empty());
         let value = &line[value_start..value_end];
-        if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) {
+        let counted = is_count(&line[name_start..name_end], &line[neutral..value_end]);
+        if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) && !counted {
             edits.push(Edit {
                 start: value_start,
                 end: value_end,
@@ -1185,6 +1217,54 @@ mod tests {
             ),
         ] {
             assert_eq!(redact(text), expected);
+        }
+    }
+
+    #[test]
+    fn a_key_glued_to_a_word_or_a_dash_is_masked() {
+        let mixed = "Zq9Wm2Kx7Lp4Zq9Wm2Kx7Lp4";
+        for prefix in ["sk-proj-", "sk-ant-", "sk-svcacct-", "sk-or-v1-", "sk-"] {
+            let key = format!("{prefix}{mixed}");
+            for (before, after) in [
+                ("-", ""),
+                ("prod-", "/x"),
+                ("backup_", ".txt"),
+                ("a/9", " b"),
+                ("%30", ""),
+            ] {
+                let out = redact(&format!("{before}{key}{after}"));
+                assert!(!out.contains("Zq9Wm2Kx"), "{before}{prefix}: {out}");
+                assert!(out.starts_with(before), "{before}{prefix}: {out}");
+            }
+        }
+        let words = "-sk-proj-aaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(redact(words), "-****aaaa");
+        for text in [
+            "task-proj-management-and-other-pages",
+            "prod-sk-learn-and-other-long-package-names-2024",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_number_under_the_name_of_a_counter_stays_visible() {
+        for text in [
+            "max_tokens:100000000",
+            "max_tokens=100000000 next",
+            "{max_tokens: 100000000}",
+            "{\"total_tokens\":1234567890,\"n\":1}",
+            "tool --max-tokens 100000000",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        for text in [
+            "max_tokens: Zq9Zq9Zq9Zq9",
+            "my_token=100000000",
+            "max_tokens: 100000000 and more",
+            "tool --api-token 100000000",
+        ] {
+            assert!(redact(text).contains("****"), "{text}");
         }
     }
 

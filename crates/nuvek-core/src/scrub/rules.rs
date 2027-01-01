@@ -13,6 +13,7 @@ const EDGE_END: &str = r"(?:(?u:[^A-Za-z0-9_-])|$)";
 
 const KEYWORDS_PER_FINDER: usize = 60;
 const LONG_KEYWORD: usize = 4;
+const RANDOM_PART: usize = 12;
 
 static RULES: LazyLock<Option<RuleSet>> = LazyLock::new(|| match RuleSet::parse(RULES_FILE) {
     Ok(rules) => Some(rules),
@@ -157,8 +158,7 @@ impl Rule {
         let pattern = &self.pattern;
         self.compile(&match self.edge {
             Edge::None => format!("({pattern})"),
-            Edge::Start => format!("{EDGE_START}({pattern})"),
-            Edge::Word => format!("{EDGE_WHOLE}({pattern})"),
+            Edge::Start | Edge::Word => format!("{EDGE_START}({pattern})"),
             Edge::Whole => format!("{EDGE_WHOLE}({pattern}){EDGE_END}"),
         })
     }
@@ -196,12 +196,25 @@ fn run_on(text: &str) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-/// Returns where the first secret at or after `at` lies, without its edges.
-fn next_secret(regex: &Regex, text: &str, at: usize) -> Option<Range<usize>> {
+/// Returns where the first match at or after `at` starts with its edge, and where it lies without one.
+fn next_match(regex: &Regex, text: &str, at: usize) -> Option<(usize, Range<usize>)> {
     if regex.captures_len() == 1 {
-        return Some(regex.find_at(text, at)?.range());
+        let found = regex.find_at(text, at)?;
+        return Some((found.start(), found.range()));
     }
-    Some(regex.captures_at(text, at)?.get(1)?.range())
+    let found = regex.captures_at(text, at)?;
+    Some((found.get(0)?.start(), found.get(1)?.range()))
+}
+
+/// Returns whether a part of a token is long and mixes digits with both cases, as words do not.
+fn looks_random(token: &str) -> bool {
+    token.split(['-', '_']).any(|part| {
+        let has = |kind: fn(&u8) -> bool| part.as_bytes().iter().any(kind);
+        part.len() >= RANDOM_PART
+            && has(u8::is_ascii_digit)
+            && has(u8::is_ascii_uppercase)
+            && has(u8::is_ascii_lowercase)
+    })
 }
 
 /// The rules, and the keywords that say which of them can match a text.
@@ -284,8 +297,15 @@ impl RuleSet {
                 continue;
             };
             let (mut at, mut run_end) = (0, 0);
-            while let Some(mut span) = next_secret(regex, text, at) {
+            while let Some((edge, mut span)) = next_match(regex, text, at) {
                 at = span.end;
+                let glued = matches!(
+                    text.as_bytes()[edge..span.start],
+                    [b'0'..=b'9' | b'_' | b'-']
+                );
+                if matches!(rule.edge, Edge::Word) && glued && !looks_random(&text[span.clone()]) {
+                    continue;
+                }
                 if !matches!(rule.edge, Edge::Whole) {
                     if span.end > run_end {
                         run_end = span.end + run_on(&text[span.end..]);
@@ -408,8 +428,8 @@ mod tests {
                 );
                 for regex in &compiled {
                     assert_eq!(
-                        next_secret(regex, &made_up.text, 0),
-                        Some(0..made_up.text.len()),
+                        next_match(regex, &made_up.text, 0),
+                        Some((0, 0..made_up.text.len())),
                         "{}: {template} is not caught whole",
                         rule.name
                     );
