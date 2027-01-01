@@ -89,7 +89,7 @@ jobs:
 
   deny:
     name: cargo-deny (${{ matrix.checks }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -101,13 +101,24 @@ jobs:
     continue-on-error: ${{ matrix.checks == 'advisories' && github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check ${{ matrix.checks }}
+      - name: Install cargo-deny (pinned release, checksum verified)
+        env:
+          CARGO_DENY_VERSION: 0.22.2
+          CARGO_DENY_SHA256: e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/cargo-deny.tgz"
+          curl -fsSLo "$tgz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$tgz" -C "$RUNNER_TEMP/bin" --strip-components=1
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: cargo-deny --log-level warn --all-features check ${{ matrix.checks }}
 
   secrets:
     name: gitleaks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,11 +127,11 @@ jobs:
       - name: Install gitleaks (pinned release, checksum verified)
         env:
           GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          GITLEAKS_SHA256: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
         run: |
           set -euo pipefail
           tgz="$RUNNER_TEMP/gitleaks.tgz"
-          curl -fsSLo "$tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLo "$tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"
           echo "${GITLEAKS_SHA256}  $tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin"
           tar -xzf "$tgz" -C "$RUNNER_TEMP/bin" gitleaks
