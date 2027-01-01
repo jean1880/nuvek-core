@@ -1,5 +1,7 @@
 #![cfg(feature = "scrub")]
 
+#[path = "score/differential.rs"]
+mod differential;
 #[path = "../src/scrub/example.rs"]
 mod example;
 #[path = "score/json.rs"]
@@ -101,10 +103,8 @@ const BASELINE: &[(&str, usize, usize)] = &[
 const MASK_MISSES: &[(&str, usize)] = &[
     ("azure storage key", 8),
     ("cloudflare api token", 8),
-    ("spaced assignment", 32),
     ("arrow assignment", 28),
     ("json member", 32),
-    ("unquoted passphrase", 32),
     ("curl user option", 16),
     ("mysql password option", 16),
     ("sshpass password option", 16),
