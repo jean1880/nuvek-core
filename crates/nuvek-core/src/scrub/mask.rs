@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 mod pem;
 pub mod stream;
+pub mod structured;
 
 use pem::{Pem, PEM_MASK};
 

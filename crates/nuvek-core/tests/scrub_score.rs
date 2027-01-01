@@ -2,6 +2,8 @@
 
 #[path = "../src/scrub/example.rs"]
 mod example;
+#[path = "score/json.rs"]
+mod json;
 #[path = "score/stream.rs"]
 mod stream;
 
@@ -823,9 +825,22 @@ fn secret_remover_score() {
     );
 }
 
+/// Returns every fake of the scored test, of its own kinds and from the rules file.
+fn samples() -> impl Iterator<Item = Placed> {
+    let fakes = kinds()
+        .into_iter()
+        .flat_map(|(name, generate)| corpus(SEED, name, generate));
+    fakes.chain(rule_examples(SEED).into_iter().flat_map(|(_, f)| f))
+}
+
 /// Returns what `mask::redact` leaves of a text, with its masks written as placeholders.
 fn masked(text: &str) -> String {
-    let out = mask::redact(text).replace("[REDACTED PEM BLOCK]", PLACEHOLDER);
+    placeholders(&mask::redact(text))
+}
+
+/// Returns masked text with every mask written as a placeholder.
+fn placeholders(masked: &str) -> String {
+    let out = masked.replace("[REDACTED PEM BLOCK]", PLACEHOLDER);
     let mut parts = out.split("****");
     let mut rest = parts.next().unwrap_or_default().to_string();
     for part in parts {

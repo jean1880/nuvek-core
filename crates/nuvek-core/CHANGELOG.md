@@ -14,6 +14,8 @@ All notable changes to `nuvek-core` are documented here. The format is based on
   secret-sounding name. `mask::Rules` adds token prefixes of the caller's own
 - *(scrub)* `scrub::mask::stream` does the same for text that arrives in pieces, cut anywhere, within
   limits that the caller sets
+- *(scrub)* `scrub::mask::structured` does the same for JSON, which stays valid and keeps its spelling.
+  Every string, number and boolean under a secret-sounding name is masked, and escapes hide nothing
 
 ### Fixed
 

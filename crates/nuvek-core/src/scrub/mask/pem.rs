@@ -160,6 +160,11 @@ impl Pem {
             && self.body.line == 0
     }
 
+    /// Returns whether a private key has begun and not ended.
+    pub(super) fn in_private_key(&self) -> bool {
+        !self.open.is_empty()
+    }
+
     /// Drops the base64 lines held back, unless a marker follows them, and returns their length.
     pub(super) fn drop_body(&mut self) -> usize {
         if self.state != State::Outside || self.marker.is_some() {

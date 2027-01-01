@@ -1,17 +1,10 @@
 use super::*;
 use nuvek_core::scrub::mask::stream::{StreamKey, StreamSanitiser};
 
-/// Returns every sample of the scored test, ordinary text included.
-fn samples() -> Vec<String> {
-    let fakes = kinds()
-        .into_iter()
-        .flat_map(|(name, generate)| corpus(SEED, name, generate));
-    let examples = rule_examples(SEED)
-        .into_iter()
-        .flat_map(|(_, placed)| placed);
+/// Returns the text of every sample, ordinary text included.
+fn texts() -> Vec<String> {
     let ordinary = ordinary(SEED).into_iter().flat_map(|(_, texts)| texts);
-    let mut samples: Vec<String> = fakes
-        .chain(examples)
+    let mut samples: Vec<String> = samples()
         .map(|placed| placed.text)
         .chain(ordinary)
         .collect();
@@ -70,7 +63,7 @@ fn check_sample(text: &str) {
 
 #[test]
 fn every_sample_streams_like_whole_text_at_every_cut() {
-    let samples = samples();
+    let samples = texts();
     assert!(samples.len() > 1000, "{}", samples.len());
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {
