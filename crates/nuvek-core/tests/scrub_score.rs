@@ -74,6 +74,24 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("slack webhook", 36, 36),
     ("grafana service account", 36, 36),
     ("mailgun", 36, 36),
+    ("github ghp cut short", 0, 8),
+    ("assignment", 0, 32),
+    ("spaced assignment", 0, 28),
+    ("colon-equals assignment", 0, 4),
+    ("arrow assignment", 0, 4),
+    ("json member", 0, 36),
+    ("unquoted passphrase", 0, 4),
+    ("password flag", 0, 4),
+    ("quoted flag passphrase", 0, 4),
+    ("lone bearer", 0, 4),
+    ("basic authorization", 0, 32),
+    ("api key header", 0, 32),
+    ("cookie header", 0, 32),
+    ("url password", 0, 32),
+    ("curl user option", 0, 4),
+    ("mysql password option", 0, 4),
+    ("sshpass password option", 0, 4),
+    ("wget password option", 0, 36),
 ];
 
 /// A small seeded generator (SplitMix64).
@@ -298,7 +316,63 @@ fn kinds() -> Vec<(&'static str, Generator)> {
             key(&["gl", "sa_"].concat(), body)
         }),
         ("mailgun", |r| key(&["ke", "y-"].concat(), r.hex(32))),
+        ("github ghp cut short", |r| {
+            key(&["gh", "p_"].concat(), r.alnum(16))
+        }),
+        ("assignment", |r| key("DB_PASSWORD=", r.alnum(20))),
+        ("spaced assignment", |r| key("db_password = ", r.alnum(20))),
+        ("colon-equals assignment", |r| {
+            key("api_key := ", r.alnum(20))
+        }),
+        ("arrow assignment", |r| {
+            framed("'password' => '", r.alnum(20), "'")
+        }),
+        ("json member", |r| {
+            framed("{\"password\": \"", r.alnum(20), "\"}")
+        }),
+        ("unquoted passphrase", |r| key("passphrase: ", words(r))),
+        ("password flag", |r| {
+            framed("tool --password ", r.alnum(20), " --verbose")
+        }),
+        ("quoted flag passphrase", |r| {
+            framed("tool --api-token '", words(r), "' next")
+        }),
+        ("lone bearer", |r| key("bearer ", r.alnum(24))),
+        ("basic authorization", |r| {
+            key("Authorization: Basic ", r.b64(28))
+        }),
+        ("api key header", |r| key("X-Api-Key: ", r.alnum(24))),
+        ("cookie header", |r| key("Cookie: session=", r.alnum(24))),
+        ("url password", |r| {
+            framed("postgres://app:", r.alnum(20), "@db.example.com/app")
+        }),
+        ("curl user option", |r| {
+            let before = ["curl -u", " alice:"].concat();
+            framed(&before, r.alnum(20), " https://example.com")
+        }),
+        ("mysql password option", |r| {
+            framed("mysql -u root -p", r.alnum(20), " db")
+        }),
+        ("sshpass password option", |r| {
+            framed("sshpass -p ", r.alnum(20), " ssh host.example.com")
+        }),
+        ("wget password option", |r| {
+            framed("wget --http-password=", r.alnum(20), " https://example.com")
+        }),
     ]
+}
+
+/// Builds a fake whose secret has public text on both sides.
+fn framed(before: &str, secret: String, after: &str) -> Fake {
+    Fake {
+        text: format!("{before}{secret}{after}"),
+        secrets: vec![secret],
+    }
+}
+
+/// Returns four made-up words.
+fn words(r: &mut Rng) -> String {
+    [0; 4].map(|_| r.pick(LOWER, 7)).join(" ")
 }
 
 /// Builds a Slack token of the given letter.
@@ -501,6 +575,24 @@ fn ordinary(seed: u64) -> Vec<(&'static str, Vec<String>)> {
                 "hooks.slack.com/services is the host for incoming webhooks",
                 "ASIAPACIFICREGIONHEADQUARTERS",
                 "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+            ]),
+        ),
+        (
+            "commands and declarations",
+            owned(&[
+                "sort -u names.txt",
+                "mkdir -p build/out",
+                "git log -p",
+                "docker run -u 1000:1000 img",
+                "mysql -u root db; mkdir -pall",
+                "curl -H 'Accept: text/html' https://example.com",
+                "if password == other {",
+                "let k = SecretKey::new(); x",
+                "let secret_key: Vec<u8> = Vec::new();",
+                "fn f(token: String) -> Result<(), E> {",
+                "def login(password: str = None) -> bool:",
+                "{password: 123, host: example.org}",
+                "Basic functionality works. Token budgeting matters.",
             ]),
         ),
         (
