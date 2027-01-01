@@ -6,6 +6,10 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- *(scrub)* say once on stderr when `gitleaks_clean` refuses text because the scanner could not run
+
 ## [1.2.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.1.1...nuvek-core-v1.2.0) - 2026-12-30
 
 ### Added
