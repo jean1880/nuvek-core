@@ -43,7 +43,14 @@ fn ends_a_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
         let hex = line.chars().all(|c| c.is_ascii_hexdigit());
         !hex && has(line, char::is_ascii_uppercase) && has(line, char::is_ascii_lowercase)
     };
-    let lines: Vec<&str> = lines.collect();
+    let mut lines: Vec<&str> = lines.collect();
+    while lines.len() > 1
+        && lines
+            .last()
+            .is_some_and(|l| l.starts_with('=') && l.len() <= 5)
+    {
+        lines.pop();
+    }
     let (first, rest) = lines.split_first().expect("a line");
     let (last, full) = match rest.split_last() {
         None => ("", rest),

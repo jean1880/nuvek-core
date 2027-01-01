@@ -1,4 +1,5 @@
 use super::super::{OpenKeys, KEY_MARKER_RE};
+use super::reads_as_words;
 
 pub(super) const PEM_MASK: &str = "[REDACTED PEM BLOCK]";
 
@@ -10,6 +11,8 @@ const END_WORD: &str = "END ";
 
 const MARKER_LIMIT: usize = 1024;
 const LEAST_BEGINNING: usize = 16;
+const LEAST_LEFT: usize = 4;
+const CHECKSUM: usize = 5;
 const MIN_WIDTH: usize = 40;
 const MAX_WIDTH: usize = 76;
 const MAX_BLANKS: usize = 64;
@@ -120,6 +123,8 @@ struct Line {
     lower: bool,
     beyond_hex: bool,
     padded: bool,
+    trailer: bool,
+    begins: bool,
 }
 
 impl Line {
@@ -130,11 +135,20 @@ impl Line {
         self.lower |= c.is_ascii_lowercase();
         self.beyond_hex |= !c.is_ascii_hexdigit();
         self.padded |= c == '=';
+        self.trailer = self.len <= CHECKSUM && (self.trailer || (self.len == 1 && c == '='));
     }
 
     /// Returns whether the line can be a part of a key's first line.
     fn can_begin(&self) -> bool {
         self.len >= LEAST_BEGINNING && self.upper && self.lower && self.beyond_hex
+    }
+
+    /// Returns whether a whole line, which reads `text`, can be all that is left of a key's body.
+    fn can_be_left(&self, text: &str) -> bool {
+        let no_hash = self.beyond_hex || (self.upper && self.lower);
+        let short = (LEAST_LEFT..MIN_WIDTH).contains(&self.len) && no_hash;
+        let capital_inside = self.lower && text.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        self.trailer || (short && (capital_inside || !reads_as_words(text)))
     }
 
     /// Returns whether the line has a width that keys are written in.
@@ -158,14 +172,14 @@ impl Run {
     fn with(self, before: Line, line: Line) -> Option<Self> {
         let shorter = line.len < before.len;
         match self {
-            Self::Nothing => line.can_begin().then_some(Self::First),
+            Self::Nothing => line.begins.then_some(Self::First),
             Self::First if line.is_full() => Some(Self::Full),
             Self::First => (line.len <= MAX_WIDTH).then_some(Self::Last),
             Self::Full if shorter => Some(Self::Last),
             Self::Full if line.len > before.len || !line.beyond_hex => None,
             Self::Full if line.padded => Some(Self::Last),
             Self::Full => Some(Self::Full),
-            Self::Last => None,
+            Self::Last => line.trailer.then_some(Self::Last),
         }
     }
 }
@@ -182,6 +196,7 @@ struct Body {
     line_at: usize,
     blanks: usize,
     escape: bool,
+    inline: bool,
     dropped: bool,
 }
 
@@ -399,7 +414,9 @@ impl Pem {
             self.held.push(c);
             self.blank(out);
         } else {
+            let indent = matches!(c, ' ' | '\t') && !self.body.inline && self.body.line.len == 0;
             self.release(out);
+            self.body.inline = !indent;
             if is_body(c) {
                 self.begin_line(c);
             } else {
@@ -428,10 +445,14 @@ impl Pem {
 
     /// Ends a line, and releases the lines that it shows to be no part of a key's body.
     fn end_line(&mut self, out: &mut String) {
-        let line = std::mem::take(&mut self.body.line);
+        let mut line = std::mem::take(&mut self.body.line);
         if line.len == 0 {
             return self.blank(out);
         }
+        let start = self.body.line_at;
+        let text = self.held.get(start..start + line.len).unwrap_or_default();
+        let inline = std::mem::take(&mut self.body.inline);
+        line.begins = line.can_begin() || (!inline && line.can_be_left(text));
         loop {
             let body = &mut self.body;
             if let Some(run) = body.run.with(body.before, line) {
@@ -444,7 +465,7 @@ impl Pem {
             let (run, at) = match body.run {
                 Run::Nothing => return self.release(out),
                 Run::Last if full && body.earlier.can_begin() => (Run::Full, body.earlier_at),
-                Run::Full | Run::Last if body.before.can_begin() => (Run::First, body.before_at),
+                Run::Full | Run::Last if body.before.begins => (Run::First, body.before_at),
                 _ => (Run::Nothing, body.line_at),
             };
             body.run = run;
@@ -466,6 +487,7 @@ impl Pem {
         };
         let tail = self.held.split_off(self.held.len() - keep);
         self.release(out);
+        self.body.inline = true;
         self.held = tail;
         if dashes > 0 {
             self.marker = Some(0);

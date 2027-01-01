@@ -1626,6 +1626,82 @@ mod tests {
         (out, before_the_end)
     }
 
+    /// Returns the lines after the full ones of a made-up key, which `tail` gives in random base64.
+    fn last_lines(
+        kind: usize,
+        width: usize,
+        tail: &mut impl FnMut(usize) -> String,
+    ) -> Vec<String> {
+        let short = 4 + width / 3;
+        match kind {
+            0 => vec![],
+            1 => vec![tail(short)],
+            2 => vec![tail(8)],
+            3 => vec![tail(short) + "="],
+            4 => vec![tail(6) + "=="],
+            5 => vec![tail(width - 1) + "="],
+            6 => vec![tail(width - 2) + "=="],
+            7 => vec![tail(width - 1) + "=", "=".to_owned()],
+            8 => vec![tail(width), "==".to_owned()],
+            _ => vec![tail(width - 4)],
+        }
+    }
+
+    #[test]
+    fn no_line_of_a_clipped_key_survives() {
+        let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/";
+        let (mut rng, mut letters) = (Lcg(0xc11b), Lcg(0x1e77));
+        let mut tail = |len: usize| -> String {
+            let chars = (0..len).map(|_| alphabet.as_bytes()[letters.next(64)]);
+            chars.map(char::from).collect()
+        };
+        for round in 0..4 {
+            for width in 40..=76 {
+                for kind in 0..10 {
+                    for (label, sum) in [
+                        ("RSA PRIVATE KEY", false),
+                        ("OPENSSH PRIVATE KEY", false),
+                        ("PGP PRIVATE KEY BLOCK", false),
+                        ("PGP PRIVATE KEY BLOCK", true),
+                    ] {
+                        let mut lines: Vec<String> = (0..6).map(|_| tail(width)).collect();
+                        lines.extend(last_lines(kind, width, &mut tail));
+                        if sum {
+                            lines.push(format!("={}", tail(4)));
+                        }
+                        let body = &lines[rng.next(7)..];
+                        let newline = ["\n", "\r\n", "\\n", "\n  "][rng.next(4)];
+                        let clipped_in_line = body.first().is_some_and(|line| line.len() == width);
+                        let before = match rng.next(3) {
+                            0 if clipped_in_line => "cut ",
+                            1 => "a line\n",
+                            _ => "",
+                        };
+                        let joined: String =
+                            body.iter().map(|line| format!("{line}{newline}")).collect();
+                        let text = format!("{before}{joined}-----END {label}-----\nnext\n");
+                        let json = serde_json::json!({ "log": text }).to_string();
+                        let chunks = random_chunks(&text, &mut rng);
+                        assert_eq!(run(&chunks), redact(&text));
+                        for out in [
+                            redact(&text),
+                            super::super::structured::redact_text(None, &json),
+                            run(&chunks),
+                        ] {
+                            for line in body.iter().filter(|line| line.len() > 2) {
+                                assert!(
+                                    !out.contains(&**line),
+                                    "{round} {width} {kind} {label} {sum} {newline:?}\n{text}\n{out}"
+                                );
+                            }
+                            assert!(out.contains("next"), "{text}\n{out}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn long_runs_of_hashes_are_shown_as_they_come() {
         for (width, digits) in [(40, 16), (64, 16), (44, 62), (88, 62)] {
