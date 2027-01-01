@@ -1,10 +1,16 @@
 #![cfg(feature = "scrub")]
 
+#[path = "score/differential.rs"]
+mod differential;
 #[path = "../src/scrub/example.rs"]
 mod example;
+#[path = "score/json.rs"]
+mod json;
+#[path = "score/stream.rs"]
+mod stream;
 
 use base64::Engine;
-use nuvek_core::scrub::{redact, redact_config};
+use nuvek_core::scrub::{mask, redact, redact_config};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -74,6 +80,34 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("slack webhook", 36, 36),
     ("grafana service account", 36, 36),
     ("mailgun", 36, 36),
+    ("github ghp cut short", 0, 8),
+    ("assignment", 0, 32),
+    ("spaced assignment", 0, 28),
+    ("colon-equals assignment", 0, 4),
+    ("arrow assignment", 0, 4),
+    ("json member", 0, 36),
+    ("unquoted passphrase", 0, 4),
+    ("password flag", 0, 4),
+    ("quoted flag passphrase", 0, 4),
+    ("lone bearer", 0, 4),
+    ("basic authorization", 0, 32),
+    ("api key header", 0, 32),
+    ("cookie header", 0, 32),
+    ("url password", 0, 32),
+    ("curl user option", 0, 4),
+    ("mysql password option", 0, 4),
+    ("sshpass password option", 0, 4),
+    ("wget password option", 0, 36),
+];
+
+const MASK_MISSES: &[(&str, usize)] = &[
+    ("azure storage key", 8),
+    ("cloudflare api token", 8),
+    ("arrow assignment", 28),
+    ("json member", 32),
+    ("curl user option", 16),
+    ("mysql password option", 16),
+    ("sshpass password option", 16),
 ];
 
 /// A small seeded generator (SplitMix64).
@@ -298,7 +332,63 @@ fn kinds() -> Vec<(&'static str, Generator)> {
             key(&["gl", "sa_"].concat(), body)
         }),
         ("mailgun", |r| key(&["ke", "y-"].concat(), r.hex(32))),
+        ("github ghp cut short", |r| {
+            key(&["gh", "p_"].concat(), r.alnum(16))
+        }),
+        ("assignment", |r| key("DB_PASSWORD=", r.alnum(20))),
+        ("spaced assignment", |r| key("db_password = ", r.alnum(20))),
+        ("colon-equals assignment", |r| {
+            key("api_key := ", r.alnum(20))
+        }),
+        ("arrow assignment", |r| {
+            framed("'password' => '", r.alnum(20), "'")
+        }),
+        ("json member", |r| {
+            framed("{\"password\": \"", r.alnum(20), "\"}")
+        }),
+        ("unquoted passphrase", |r| key("passphrase: ", words(r))),
+        ("password flag", |r| {
+            framed("tool --password ", r.alnum(20), " --verbose")
+        }),
+        ("quoted flag passphrase", |r| {
+            framed("tool --api-token '", words(r), "' next")
+        }),
+        ("lone bearer", |r| key("bearer ", r.alnum(24))),
+        ("basic authorization", |r| {
+            key("Authorization: Basic ", r.b64(28))
+        }),
+        ("api key header", |r| key("X-Api-Key: ", r.alnum(24))),
+        ("cookie header", |r| key("Cookie: session=", r.alnum(24))),
+        ("url password", |r| {
+            framed("postgres://app:", r.alnum(20), "@db.example.com/app")
+        }),
+        ("curl user option", |r| {
+            let before = ["curl -u", " alice:"].concat();
+            framed(&before, r.alnum(20), " https://example.com")
+        }),
+        ("mysql password option", |r| {
+            framed("mysql -u root -p", r.alnum(20), " db")
+        }),
+        ("sshpass password option", |r| {
+            framed("sshpass -p ", r.alnum(20), " ssh host.example.com")
+        }),
+        ("wget password option", |r| {
+            framed("wget --http-password=", r.alnum(20), " https://example.com")
+        }),
     ]
+}
+
+/// Builds a fake whose secret has public text on both sides.
+fn framed(before: &str, secret: String, after: &str) -> Fake {
+    Fake {
+        text: format!("{before}{secret}{after}"),
+        secrets: vec![secret],
+    }
+}
+
+/// Returns four made-up words.
+fn words(r: &mut Rng) -> String {
+    [0; 4].map(|_| r.pick(LOWER, 7)).join(" ")
 }
 
 /// Builds a Slack token of the given letter.
@@ -471,7 +561,13 @@ fn ordinary(seed: u64) -> Vec<(&'static str, Vec<String>)> {
     let regions = many(&|r| format!("s3://logs-{}-us-east-1/{}", r.hex(32), r.hex(40)));
     let sparse = many(&|r| {
         let bytes: Vec<u8> = (0..300)
-            .map(|_| if r.draw() % 4 == 0 { r.draw() as u8 } else { 0 })
+            .map(|_| {
+                if r.draw().is_multiple_of(4) {
+                    r.draw() as u8
+                } else {
+                    0
+                }
+            })
             .collect();
         format!("wasm {}", b64.encode(bytes))
     });
@@ -501,6 +597,24 @@ fn ordinary(seed: u64) -> Vec<(&'static str, Vec<String>)> {
                 "hooks.slack.com/services is the host for incoming webhooks",
                 "ASIAPACIFICREGIONHEADQUARTERS",
                 "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+            ]),
+        ),
+        (
+            "commands and declarations",
+            owned(&[
+                "sort -u names.txt",
+                "mkdir -p build/out",
+                "git log -p",
+                "docker run -u 1000:1000 img",
+                "mysql -u root db; mkdir -pall",
+                "curl -H 'Accept: text/html' https://example.com",
+                "if password == other {",
+                "let k = SecretKey::new(); x",
+                "let secret_key: Vec<u8> = Vec::new();",
+                "fn f(token: String) -> Result<(), E> {",
+                "def login(password: str = None) -> bool:",
+                "{password: 123, host: example.org}",
+                "Basic functionality works. Token budgeting matters.",
             ]),
         ),
         (
@@ -713,6 +827,76 @@ fn secret_remover_score() {
     assert!(
         failures.is_empty(),
         "the secret remover score got worse:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Returns every fake of the scored test, of its own kinds and from the rules file.
+fn samples() -> impl Iterator<Item = Placed> {
+    let fakes = kinds()
+        .into_iter()
+        .flat_map(|(name, generate)| corpus(SEED, name, generate));
+    fakes.chain(rule_examples(SEED).into_iter().flat_map(|(_, f)| f))
+}
+
+/// Returns what `mask::redact` leaves of a text, with its masks written as placeholders.
+fn masked(text: &str) -> String {
+    placeholders(&mask::redact(text))
+}
+
+/// Returns masked text with every mask written as a placeholder.
+fn placeholders(masked: &str) -> String {
+    let out = masked.replace("[REDACTED PEM BLOCK]", PLACEHOLDER);
+    let mut parts = out.split("****");
+    let mut rest = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let last_four = part.char_indices().nth(4).map_or(part.len(), |(at, _)| at);
+        rest.push_str(PLACEHOLDER);
+        rest.push_str(&part[last_four..]);
+    }
+    rest
+}
+
+#[test]
+fn mask_score() {
+    let mut report = String::from("\nfakes caught by mask::redact\n");
+    let mut failures = Vec::new();
+    let generated = kinds()
+        .into_iter()
+        .map(|(name, generate)| (name.to_string(), corpus(SEED, name, generate)));
+    let examples = rule_examples(SEED).into_iter();
+    for (name, fakes) in generated.chain(examples.map(|(name, f)| (format!("rule {name}"), f))) {
+        let mut count = 0;
+        for placed in &fakes {
+            let out = masked(&placed.text);
+            if caught(placed, &out) {
+                count += 1;
+            } else if caught(placed, &redact(&placed.text)) {
+                failures.push(format!("{name}: only redact catches {:?}", placed.text));
+            }
+        }
+        let _ = writeln!(report, "{name:<48}{:>6}{count:>8}", fakes.len());
+        let expected = MASK_MISSES
+            .iter()
+            .find(|(missed, _)| *missed == name)
+            .map_or(fakes.len(), |(_, caught)| *caught);
+        if count < expected {
+            failures.push(format!("{name}: caught {count}, baseline {expected}"));
+        }
+    }
+    let _ = writeln!(report, "\nordinary text changed");
+    for (category, samples) in ordinary(SEED) {
+        for text in samples {
+            let out = mask::redact(&text);
+            if out != text {
+                let _ = writeln!(report, "[{category}] {text:?} -> {out:?}");
+            }
+        }
+    }
+    println!("{report}");
+    assert!(
+        failures.is_empty(),
+        "the mask score got worse:\n{}",
         failures.join("\n")
     );
 }

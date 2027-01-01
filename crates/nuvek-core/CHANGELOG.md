@@ -6,6 +6,23 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- *(scrub)* `scrub::mask` removes secrets from text that a program shows or stores, leaving `****`
+  and the last four characters. Beside everything `redact` finds, it masks assignments,
+  command-line credentials, credential headers and URL passwords, and values kept under a
+  secret-sounding name. Certificates and public keys stay readable, and a secret shorter than eight
+  characters becomes `****` alone. `mask::Rules` adds token prefixes of the caller's own
+- *(scrub)* `scrub::mask::stream` does the same for text that arrives in pieces, cut anywhere, within
+  limits that the caller sets. Any value that can be hashed names a stream, and `cancel_all` forgets
+  every stream when nothing more will come for any of them. Past about 65,000 refused streams at once,
+  each further one stays refused until `cancel_all`, and new streams are then refused by chance too:
+  about 1.8% of them after one million such streams, 84% after five million
+- *(scrub)* `scrub::mask::structured` does the same for JSON, which stays valid and keeps its spelling.
+  Every string and number under a secret-sounding name or a credential header is masked, and escapes
+  hide nothing. `true`, `false`, `null` and token counters such as `max_tokens` stay readable. A list
+  of arguments hides what the same command hides as text
+
 ### Fixed
 
 - *(scrub)* say once on stderr when `gitleaks_clean` refuses text because the scanner could not run

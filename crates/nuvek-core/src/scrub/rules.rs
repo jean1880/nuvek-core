@@ -13,6 +13,7 @@ const EDGE_END: &str = r"(?:(?u:[^A-Za-z0-9_-])|$)";
 
 const KEYWORDS_PER_FINDER: usize = 60;
 const LONG_KEYWORD: usize = 4;
+const RANDOM_PART: usize = 12;
 
 static RULES: LazyLock<Option<RuleSet>> = LazyLock::new(|| match RuleSet::parse(RULES_FILE) {
     Ok(rules) => Some(rules),
@@ -39,6 +40,7 @@ enum Edge {
     #[default]
     None,
     Start,
+    Word,
     Whole,
 }
 
@@ -51,6 +53,10 @@ struct Entry {
     pattern: String,
     #[serde(default)]
     edge: Edge,
+    mask_pattern: Option<String>,
+    mask_edge: Option<Edge>,
+    #[serde(default)]
+    short: Vec<String>,
     examples: Vec<String>,
 }
 
@@ -67,6 +73,11 @@ impl Entry {
         let usable = |k: &String| !k.is_empty() && k.is_ascii();
         if entry.keywords.is_empty() || !entry.keywords.iter().all(usable) {
             return Err(format!("{name}: keywords must be non-empty ASCII text"));
+        }
+        if !entry.short.iter().all(usable) {
+            return Err(format!(
+                "{name}: short prefixes must be non-empty ASCII text"
+            ));
         }
         if entry.examples.is_empty() {
             return Err(format!("{name}: it has no example"));
@@ -85,17 +96,35 @@ struct Rule {
     edge: Edge,
     bare: OnceLock<Option<Regex>>,
     edged: OnceLock<Option<Regex>>,
+    to_mask: Option<Box<Rule>>,
 }
 
 impl Rule {
     /// Takes the rule from its entry.
     fn new(entry: Entry) -> Self {
+        let to_mask = (entry.mask_pattern.is_some() || entry.mask_edge.is_some()).then(|| {
+            let pattern = entry.mask_pattern.as_ref().unwrap_or(&entry.pattern);
+            Box::new(Self::of(
+                &entry.name,
+                pattern,
+                entry.mask_edge.unwrap_or(entry.edge),
+            ))
+        });
         Self {
-            name: entry.name,
-            pattern: entry.pattern,
-            edge: entry.edge,
+            to_mask,
+            ..Self::of(&entry.name, &entry.pattern, entry.edge)
+        }
+    }
+
+    /// Builds a rule that finds the same for every caller.
+    fn of(name: &str, pattern: &str, edge: Edge) -> Self {
+        Self {
+            name: name.to_owned(),
+            pattern: pattern.to_owned(),
+            edge,
             bare: OnceLock::new(),
             edged: OnceLock::new(),
+            to_mask: None,
         }
     }
 
@@ -129,7 +158,7 @@ impl Rule {
         let pattern = &self.pattern;
         self.compile(&match self.edge {
             Edge::None => format!("({pattern})"),
-            Edge::Start => format!("{EDGE_START}({pattern})"),
+            Edge::Start | Edge::Word => format!("{EDGE_START}({pattern})"),
             Edge::Whole => format!("{EDGE_WHOLE}({pattern}){EDGE_END}"),
         })
     }
@@ -167,12 +196,25 @@ fn run_on(text: &str) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-/// Returns where the first secret at or after `at` lies, without its edges.
-fn next_secret(regex: &Regex, text: &str, at: usize) -> Option<Range<usize>> {
+/// Returns where the first match at or after `at` starts with its edge, and where it lies without one.
+fn next_match(regex: &Regex, text: &str, at: usize) -> Option<(usize, Range<usize>)> {
     if regex.captures_len() == 1 {
-        return Some(regex.find_at(text, at)?.range());
+        let found = regex.find_at(text, at)?;
+        return Some((found.start(), found.range()));
     }
-    Some(regex.captures_at(text, at)?.get(1)?.range())
+    let found = regex.captures_at(text, at)?;
+    Some((found.get(0)?.start(), found.get(1)?.range()))
+}
+
+/// Returns whether a part of a token is long and mixes digits with both cases, as words do not.
+fn looks_random(token: &str) -> bool {
+    token.split(['-', '_']).any(|part| {
+        let has = |kind: fn(&u8) -> bool| part.as_bytes().iter().any(kind);
+        part.len() >= RANDOM_PART
+            && has(u8::is_ascii_digit)
+            && has(u8::is_ascii_uppercase)
+            && has(u8::is_ascii_lowercase)
+    })
 }
 
 /// The rules, and the keywords that say which of them can match a text.
@@ -180,6 +222,7 @@ struct RuleSet {
     rules: Vec<Rule>,
     finders: Vec<Regex>,
     by_keyword: HashMap<String, Vec<usize>>,
+    short: Vec<String>,
 }
 
 impl RuleSet {
@@ -214,10 +257,12 @@ impl RuleSet {
                 Regex::new(&any.join("|")).map_err(|e| format!("the keywords: {e}"))
             })
             .collect::<Result<_, _>>()?;
+        let short = entries.iter().flat_map(|e| e.short.clone()).collect();
         Ok(Self {
             rules: entries.into_iter().map(Rule::new).collect(),
             finders,
             by_keyword,
+            short,
         })
     }
 
@@ -241,15 +286,26 @@ impl RuleSet {
     }
 
     /// Returns where every secret lies and the name of its rule, in order and merged.
-    fn secrets(&'static self, text: &str) -> Result<Vec<Found>, Malformed> {
+    fn secrets(&'static self, text: &str, to_mask: bool) -> Result<Vec<Found>, Malformed> {
         let mut found = Vec::new();
         for rule in self.candidates(text) {
+            let rule = match &rule.to_mask {
+                Some(other) if to_mask => other,
+                _ => rule,
+            };
             let Some(regex) = rule.regex_for(text)? else {
                 continue;
             };
             let (mut at, mut run_end) = (0, 0);
-            while let Some(mut span) = next_secret(regex, text, at) {
+            while let Some((edge, mut span)) = next_match(regex, text, at) {
                 at = span.end;
+                let glued = matches!(
+                    text.as_bytes()[edge..span.start],
+                    [b'0'..=b'9' | b'_' | b'-']
+                );
+                if matches!(rule.edge, Edge::Word) && glued && !looks_random(&text[span.clone()]) {
+                    continue;
+                }
                 if !matches!(rule.edge, Edge::Whole) {
                     if span.end > run_end {
                         run_end = span.end + run_on(&text[span.end..]);
@@ -281,7 +337,17 @@ impl RuleSet {
 
 /// Returns every secret the rules find, in order and merged.
 pub(super) fn secrets(text: &str) -> Result<Vec<Found>, Malformed> {
-    RULES.as_ref().ok_or(Malformed)?.secrets(text)
+    RULES.as_ref().ok_or(Malformed)?.secrets(text, false)
+}
+
+/// Returns every secret the rules find, read the way `scrub::mask` reads them.
+pub(super) fn secrets_to_mask(text: &str) -> Result<Vec<Found>, Malformed> {
+    RULES.as_ref().ok_or(Malformed)?.secrets(text, true)
+}
+
+/// Returns the prefixes after which a few characters are enough where the last four stay readable.
+pub(super) fn short_prefixes() -> &'static [String] {
+    RULES.as_ref().map_or(&[], |rules| &rules.short)
 }
 
 /// True when the rules find a secret, or cannot be read.
@@ -297,7 +363,7 @@ mod tests {
 
     /// Masks a text by the given rules.
     fn masked(rules: &'static RuleSet, text: &str) -> String {
-        let found = rules.secrets(text);
+        let found = rules.secrets(text, false);
         found.map_or(PLACEHOLDER.to_string(), |found| {
             replace_found(text, &found, |_| PLACEHOLDER.to_string())
         })
@@ -362,12 +428,19 @@ mod tests {
                 );
                 for regex in &compiled {
                     assert_eq!(
-                        next_secret(regex, &made_up.text, 0),
-                        Some(0..made_up.text.len()),
+                        next_match(regex, &made_up.text, 0),
+                        Some((0, 0..made_up.text.len())),
                         "{}: {template} is not caught whole",
                         rule.name
                     );
                 }
+                let to_mask = secrets_to_mask(&made_up.text).ok().unwrap();
+                assert_eq!(
+                    to_mask.first().map(|(span, _)| span.clone()),
+                    Some(0..made_up.text.len()),
+                    "{}: {template} is not masked whole",
+                    rule.name
+                );
             }
         }
     }
