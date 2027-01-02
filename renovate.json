@@ -1,3 +1,17 @@
 {
-  "$schema": "https://docs.renovatebot.com/renovate-schema.json"
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "description": "Types of these crates are in the public API, so a new minor version of them needs a new major version here",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["reqwest"],
+      "allowedVersions": "<0.13"
+    },
+    {
+      "description": "Its error type is in the public API, so a new minor version of it needs a new major version here",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["fancy-regex"],
+      "allowedVersions": "<0.22"
+    }
+  ]
 }
