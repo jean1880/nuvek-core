@@ -2,7 +2,7 @@
 
 `scrub::touches_secret_surface(text)` answers one question: does this command or tool input
 handle a secret? A caller that feeds transcripts, logs or tool output to a model or a store drops
-anything that does. Its knowledge comes from three layers, all combined and all additive.
+the whole segment if it does. When the check cannot decide, the answer is yes. Its knowledge comes from three layers, all combined and all additive.
 
 **1. Built-in surfaces, always on.** `*.key` and `*.pem` files, `~/.ssh/`, `.env`, `.env.*` and
 `<name>.env` files such as `prod.env` (not `.envrc` or `process.env`), `~/.netrc`,
@@ -38,6 +38,8 @@ An entry matches wherever its path appears in a command. A `~/` entry is matched
 home-relative part under any prefix, so `~/.config/example-app/token` also catches
 `$HOME/.config/example-app/token` and a `cd ~ && cat .config/example-app/token`. The cost is that a
 very short `~/` entry such as `~/bin` also matches `/usr/bin`: name the specific file or directory.
+An absolute entry is matched by its full path, and also by its home-relative part if it lies below
+the home directory.
 
 **3. Patterns in code.** `scrub::extra_secret_surfaces([r"vault-cli\s+unseal"])` registers regex
 fragments for surfaces a path cannot express, such as a CLI subcommand. It is one-shot (the first

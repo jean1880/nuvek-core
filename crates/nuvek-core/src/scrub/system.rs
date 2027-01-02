@@ -103,7 +103,7 @@ pub(super) fn spellings(_text: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// Returns the text with `/` as its only separator, and that text with its paths as Windows resolves them.
+/// Returns the text with `/` as its only separator, and its form after each step in which Windows resolves a path.
 #[cfg(windows)]
 pub(super) fn spellings(text: &str) -> Vec<String> {
     let slashed = with_slashes(text);
@@ -114,9 +114,23 @@ pub(super) fn spellings(text: &str) -> Vec<String> {
             _ => "/ProgramData/",
         }
     });
-    let inner = DOT_BEFORE_SLASH_RE.replace_all(&folders, "${1}/");
-    let resolved = DOTS_AT_END_RE.replace_all(&inner, "${1}${2}").into_owned();
-    vec![slashed, resolved]
+    let mut forms = Vec::new();
+    for form in [slashed.as_str(), &folders] {
+        let inner = DOT_BEFORE_SLASH_RE.replace_all(form, "${1}/");
+        let ends = DOTS_AT_END_RE.replace_all(&inner, "${1}${2}");
+        for form in [form, &inner, &ends] {
+            add_new(&mut forms, form);
+        }
+    }
+    forms
+}
+
+/// Adds a form of a path or text unless it is already in the list.
+#[cfg(windows)]
+fn add_new(forms: &mut Vec<String>, form: &str) {
+    if !forms.iter().any(|known| known == form) {
+        forms.push(form.to_owned());
+    }
 }
 
 /// Returns the text with one `/` for each run of separators.
@@ -140,23 +154,19 @@ pub(super) fn entry_paths(entry: &str) -> Vec<String> {
     vec![entry.to_owned()]
 }
 
-/// Returns the paths to look for when a surfaces file has this entry, first the one without a drive.
+/// Returns the paths to look for when a surfaces file has this entry, first the one without a drive or ignored dots.
 #[cfg(windows)]
 pub(super) fn entry_paths(entry: &str) -> Vec<String> {
     let slashed = with_slashes(entry);
-    let mut path = DOT_BEFORE_SLASH_RE
-        .replace_all(&slashed, "${1}/")
-        .into_owned();
-    let end = path.trim_end_matches(['.', ' ']);
-    if !end.ends_with('/') {
-        path.truncate(end.len());
+    let inner = DOT_BEFORE_SLASH_RE.replace_all(&slashed, "${1}/");
+    let end = inner.trim_end_matches(['.', ' ']);
+    let trimmed = if end.ends_with('/') { &inner } else { end };
+    let mut paths = Vec::new();
+    for path in [trimmed, &inner, &slashed] {
+        add_new(&mut paths, &DRIVE_RE.replace(path, "/"));
+        add_new(&mut paths, path);
     }
-    let without_drive = DRIVE_RE.replace(&path, "/").into_owned();
-    if without_drive == path {
-        vec![path]
-    } else {
-        vec![without_drive, path]
-    }
+    paths
 }
 
 /// Returns the home directory as the path of an entry spells it.
@@ -356,6 +366,28 @@ mod tests {
                     r"type %APPDATA%\app\roaming",
                     r"type $env:AppData\app\roaming",
                 ],
+            ),
+            (
+                "/vault./%APPDATA%/dotted",
+                &[
+                    r"Get-Content 'C:\vault.\%APPDATA%\dotted'",
+                    r"Get-Content 'C:\vault\%APPDATA%\dotted'",
+                ],
+            ),
+            (
+                "/vault/%APPDATA%/literal",
+                &[r"Get-Content 'C:\vault.\%APPDATA%\literal'"],
+            ),
+            (
+                "/ProgramData/My. Files/inner",
+                &[
+                    r"type 'C:\ProgramData.\My. Files\inner'",
+                    r"type '%ProgramData%\My. Files\inner'",
+                ],
+            ),
+            (
+                "/ProgramData/app/The. End",
+                &[r"type '%ProgramData%\app.\The. End'"],
             ),
             (
                 "~/AppData/Local/app/local",

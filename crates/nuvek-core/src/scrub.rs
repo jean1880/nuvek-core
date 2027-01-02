@@ -711,11 +711,7 @@ fn read_surfaces_file(location: &SurfacesLocation) -> Result<Option<String>, Scr
         .map_err(|e| read_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
-/// Turn one `surfaces` entry into the regex fragments that detect it in a command.
-///
-/// A `~/rel` entry yields one fragment for `rel` wherever it appears after a path boundary, which
-/// covers `~/rel`, `$HOME/rel`, `${HOME}/rel` and an absolute home path alike. An absolute entry
-/// yields its absolute form, plus the home-relative form when it lies under one of `homes`.
+/// Returns the regex fragments that detect one `surfaces` entry in a command, or why the entry is refused.
 fn surface_fragments(entry: &str, homes: &[String]) -> Result<Vec<String>, String> {
     let e = entry.trim();
     if e.is_empty() {
@@ -928,14 +924,7 @@ pub fn has_secret(text: &str) -> bool {
     !text.is_empty() && (KEY_MARKER_RE.is_match(text) || rules::has_secret(text))
 }
 
-/// True if a tool command/input touches a known secret-bearing surface (fail-closed source
-/// exclusion — the caller drops the whole segment so it never reaches a model or the store).
-/// Checks the built-in universal surfaces, the config file loaded by [`init`], and anything
-/// registered via [`extra_secret_surfaces`]. On Windows it also reads the text with `/` for `\` and
-/// with its paths as Windows resolves them.
-///
-/// Without a successful [`init`] it checks the built-in surfaces alone and logs a warning once,
-/// because a deployment's configured surfaces are then not in force.
+/// Returns whether a command or tool input names a secret surface: a built-in one, one that [`init`] loaded, or one from [`extra_secret_surfaces`].
 #[must_use]
 pub fn touches_secret_surface(text: &str) -> bool {
     if text.is_empty() {
