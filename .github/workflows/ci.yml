@@ -1,6 +1,6 @@
 name: CI
 
-# The gate (fmt, clippy, tests, docs, MSRV, cargo-deny, gitleaks) on every run. On a push to
+# The gate (fmt, clippy, tests, docs, Windows, MSRV, cargo-deny, gitleaks) on every run. On a push to
 # master, and only when the repository variable PUBLISH is 'true', release-plz also runs:
 # release-pr opens or updates the release pull request (version bumps and CHANGELOG entries), and
 # release publishes to crates.io, tags each crate and creates its GitHub Release once every gate
@@ -67,6 +67,37 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
+
+  windows:
+    name: Windows (scrub)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-gnu
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: wine
+      WINEDEBUG: "-all"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Windows linker and Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+      - name: Install the Rust target
+        run: rustup target add "$CARGO_BUILD_TARGET"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-windows-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-windows-
+      - name: Build
+        run: cargo build --locked -p nuvek-core --no-default-features --features scrub
+      - name: Create the Wine prefix
+        run: wineboot --init
+      - name: Run the unit tests as a Windows program
+        run: cargo test --locked -p nuvek-core --no-default-features --features scrub --lib
 
   msrv:
     name: MSRV (1.90)
@@ -166,7 +197,7 @@ jobs:
   release:
     name: release
     # Every gate job above passed on this exact commit, in this run.
-    needs: [check, msrv, deny, secrets]
+    needs: [check, windows, msrv, deny, secrets]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30

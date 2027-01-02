@@ -52,10 +52,11 @@ fn mask(secret: &str) -> String {
 #[non_exhaustive]
 pub struct InvalidPrefix;
 
-/// The secrets to look for: the built-in ones, and tokens that only the caller knows.
+/// The secrets to look for: the built-in ones, and those that the caller adds.
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     prefixes: Arc<Vec<(String, usize)>>,
+    weak_names: bool,
 }
 
 impl Rules {
@@ -70,6 +71,13 @@ impl Rules {
         }
         Arc::make_mut(&mut self.prefixes).push((prefix.to_owned(), min_chars));
         Ok(self)
+    }
+
+    /// Masks every string and number under a weak name such as `key` or `sort_key` in JSON and in keyed values, except plain words in `redact_keyed_shown`, but changes nothing in plain text or streams.
+    #[must_use]
+    pub fn with_weak_names(mut self) -> Self {
+        self.weak_names = true;
+        self
     }
 
     /// Masks every secret in a text, reading each line, which `\n` or a bare `\r` ends, on its own.
@@ -89,7 +97,9 @@ impl Rules {
     #[must_use]
     pub fn redact_keyed(&self, key: &str, value: &str) -> String {
         let secret = is_sensitive_name(key)
-            && (is_secret_name(key) || value.chars().count() >= MIN_SECRET_CHARS);
+            && (is_secret_name(key)
+                || value.chars().count() >= MIN_SECRET_CHARS
+                || (self.weak_names && !is_count(key, value)));
         if secret && !value.is_empty() && !is_masked(value) {
             mask(value)
         } else {
@@ -1123,6 +1133,25 @@ mod tests {
             let refused = Rules::default().with_token_prefix(prefix, 6);
             assert_eq!(refused.unwrap_err(), InvalidPrefix, "{prefix:?}");
         }
+    }
+
+    #[test]
+    fn a_caller_has_short_values_under_weak_names_masked() {
+        let strict = Rules::default().with_weak_names();
+        for name in ["key", "sort_key", "api_key", "token"] {
+            for value in ["asc", "x1", "1234"] {
+                assert_eq!(redact_keyed(name, value), value);
+                assert_eq!(strict.redact_keyed(name, value), "****", "{name}");
+            }
+            for value in ["x1", "1234"] {
+                assert_eq!(redact_keyed_shown(name, value), value);
+                assert_eq!(strict.redact_keyed_shown(name, value), "****", "{name}");
+            }
+            assert_eq!(strict.redact_keyed(name, ""), "");
+            assert_eq!(strict.redact_keyed_shown(name, "created_at"), "created_at");
+        }
+        assert_eq!(strict.redact_keyed("max_tokens", "4096"), "4096");
+        assert_eq!(strict.redact_keyed("note", "asc"), "asc");
     }
 
     /// Returns a header with a made-up value.

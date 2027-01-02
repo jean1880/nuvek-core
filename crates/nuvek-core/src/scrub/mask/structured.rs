@@ -428,10 +428,15 @@ impl Name {
         self.kind == Kind::Secret
     }
 
-    fn new(text: &str) -> Self {
+    /// Reads a name, which the rules may take for that of a secret when it is only perhaps one.
+    fn new(rules: &Rules, text: &str) -> Self {
+        let kind = match Kind::of(text) {
+            Kind::Weak if rules.weak_names => Kind::Secret,
+            kind => kind,
+        };
         Self {
             text: text.into(),
-            kind: Kind::of(text),
+            kind,
         }
     }
 
@@ -501,6 +506,7 @@ struct Part<'a> {
 
 /// Masks the names, the strings and, under a name that says it is a secret, the numbers of scanned JSON text.
 fn walk(
+    rules: &Rules,
     text: &str,
     parent: Option<&Name>,
     mut mask: impl FnMut(Part<'_>) -> String,
@@ -568,7 +574,8 @@ fn walk(
         });
         if token == Token::Key {
             if let Some(level) = levels.last_mut() {
-                level.name = Some(Name::new(&read).inside(level.under.as_ref()));
+                let name = Name::new(rules, &read);
+                level.name = Some(name.inside(level.under.as_ref()));
             }
         }
         if safe != read {
@@ -592,8 +599,9 @@ pub fn mask_json(
     if shape(text)? != Shape::Containers {
         return Ok(None);
     }
-    let parent = parent.map(Name::new);
-    let masked = walk(text, parent.as_ref(), |part| {
+    let rules = Rules::default();
+    let parent = parent.map(|name| Name::new(&rules, name));
+    let masked = walk(&rules, text, parent.as_ref(), |part| {
         let name = part.name.map(|name| &*name.text);
         mask(name, part.text, part.token == Token::Key)
     });
@@ -621,7 +629,8 @@ impl Rules {
     /// Masks every secret in text that may be JSON, and everything under a name that says it is a secret.
     #[must_use]
     pub fn redact_text(&self, parent: Option<&str>, text: &str) -> String {
-        self.redact_within(parent.map(Name::new).as_ref(), text, 0)
+        let parent = parent.map(|name| Name::new(self, name));
+        self.redact_within(parent.as_ref(), text, 0)
     }
 
     /// Masks a text that lies `within` that many strings of other JSON text.
@@ -632,7 +641,7 @@ impl Rules {
             Ok(_) | Err(TooDeep) => return WITHHELD.to_owned(),
         };
         let mut pem = Pem::default();
-        let masked = walk(text, parent, |part| {
+        let masked = walk(self, text, parent, |part| {
             self.redact_part(part, &mut pem, within + 1)
         });
         match masked {
@@ -674,7 +683,7 @@ impl Rules {
         within: usize,
     ) -> String {
         let argument = split_argument(text);
-        let named = argument.map(|(name, value)| (Name::new(name), value));
+        let named = argument.map(|(name, value)| (Name::new(self, name), value));
         let named = named.filter(|(name, _)| name.kind != Kind::Plain);
         let before = arguments.option.take();
         let masked = arguments.mask_next(self, text);
@@ -1001,6 +1010,45 @@ mod tests {
         ] {
             assert_eq!(clean(text), expected);
         }
+    }
+
+    #[test]
+    fn a_caller_has_every_value_under_a_weak_name_masked() {
+        let strict = Rules::default().with_weak_names();
+        for name in [
+            "key",
+            "keys",
+            "key_name",
+            "sort_key",
+            "primary_key",
+            "cache_key",
+            "sortKey",
+        ] {
+            for (value, masked) in [
+                (r#""RBIODZTH""#, r#""****DZTH""#),
+                (r#""asc""#, r#""****""#),
+                ("7", r#""****""#),
+                (
+                    r#"["created_at",{"id":42}]"#,
+                    r#"["****d_at",{"id":"****"}]"#,
+                ),
+                (r#""{\"id\":\"words\"}""#, r#""{\"id\":\"****\"}""#),
+                (r#"{"max_tokens":5}"#, r#"{"max_tokens":"****"}"#),
+                ("[null,true,\"\"]", "[null,true,\"\"]"),
+            ] {
+                let text = format!("{{\"{name}\" : {value}}}");
+                let expected = format!("{{\"{name}\" : {masked}}}");
+                assert_eq!(strict.redact_text(None, &text), expected);
+                assert_eq!(strict.redact_text(None, &expected), expected);
+            }
+            assert_eq!(strict.redact_text(Some(name), "RBIODZTH"), "****DZTH");
+            let text = format!(r#"["run","--{name}","asc","--{name}",7,"--{name}=asc","asc"]"#);
+            let expected =
+                format!(r#"["run","--{name}","****","--{name}","****","--{name}=****","asc"]"#);
+            assert_eq!(strict.redact_text(None, &text), expected);
+        }
+        let text = r#"{"max_tokens":4096,"name":"RBIODZTH","keyword":null,"count":7}"#;
+        assert_eq!(strict.redact_text(None, text), text);
     }
 
     #[test]

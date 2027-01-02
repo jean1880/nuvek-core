@@ -49,6 +49,7 @@
 
 pub mod env;
 pub mod error;
+#[cfg(unix)]
 pub mod util;
 
 #[cfg(feature = "digest")]
@@ -98,7 +99,6 @@ pub(crate) mod test_lock {
 #[cfg(test)]
 pub(crate) mod test_isolation {
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     /// Set in the child process, naming the one test it runs.
     const CHILD_ENV: &str = "NUVEK_TEST_ISOLATED_CHILD";
@@ -121,9 +121,12 @@ pub(crate) mod test_isolation {
             .env(CHILD_ENV, test_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = crate::util::command_output_timeout(cmd, Duration::from_secs(60))
+        #[cfg(unix)]
+        let out = crate::util::command_output_timeout(cmd, std::time::Duration::from_secs(60))
             .expect("spawn the test binary")
             .unwrap_or_else(|| panic!("{test_path} did not finish within the deadline"));
+        #[cfg(not(unix))]
+        let out = cmd.output().expect("spawn the test binary");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && stdout.contains("1 passed"),

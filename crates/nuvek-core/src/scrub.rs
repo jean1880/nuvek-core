@@ -32,26 +32,21 @@
 //! }
 //! ```
 
-use crate::util::command_output_timeout;
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Once, PoisonError, RwLock};
-use std::time::Duration;
 
 #[cfg(test)]
 mod example;
+#[cfg(unix)]
+mod gitleaks;
 pub mod mask;
 mod rules;
-
-/// Upper bound on one `gitleaks` scan (30s), treated fail-closed on overrun.
-const GITLEAKS_TIMEOUT: Duration = Duration::from_secs(30);
+mod system;
 
 const PLACEHOLDER: &str = "«REDACTED-SECRET»";
 const PRIVATE_KEY: &str = "private-key";
@@ -518,7 +513,7 @@ pub fn init() -> Result<InitReport, ScrubConfigError> {
     // file. The explicit variable is read raw too, because SET-but-blank
     // (`NUVEK_SECRET_SURFACES_FILE=${UNSET_VAR}` in a unit file) is a mistake to report, not a
     // request for the default location.
-    let home = path_var("HOME");
+    let home = system::home();
     let location = resolve_location(
         std::env::var_os(SURFACES_FILE_ENV),
         path_var("XDG_CONFIG_HOME"),
@@ -537,7 +532,7 @@ fn path_var(name: &str) -> Option<PathBuf> {
 }
 
 fn is_blank(v: &std::ffi::OsStr) -> bool {
-    v.as_bytes().iter().all(u8::is_ascii_whitespace)
+    v.as_encoded_bytes().iter().all(u8::is_ascii_whitespace)
 }
 
 /// Has [`init`] succeeded in this process?
@@ -565,9 +560,9 @@ fn resolve_location(
         if is_blank(&raw) {
             return Err(invalid("it is set but blank"));
         }
-        let path = match raw.as_bytes().strip_prefix(b"~/") {
+        let path = match system::below_home(&raw) {
             Some(rest) => match home.as_deref() {
-                Some(h) => h.join(std::ffi::OsStr::from_bytes(rest)),
+                Some(h) => h.join(rest),
                 None => return Err(invalid("it starts with `~/` but $HOME is unset")),
             },
             None => PathBuf::from(&raw),
@@ -610,7 +605,7 @@ impl SurfaceStore {
         let Some(text) = read_surfaces_file(&location)? else {
             return Ok(report);
         };
-        let home = home.and_then(Path::to_str);
+        let homes = system::entry_homes(home);
         let path = location.path;
         let file: SurfacesFile = toml::from_str(&text).map_err(|e| ScrubConfigError::Parse {
             path: path.clone(),
@@ -625,7 +620,7 @@ impl SurfaceStore {
                 entry: entry.clone(),
                 reason,
             };
-            let entry_fragments = surface_fragments(entry, home).map_err(invalid)?;
+            let entry_fragments = surface_fragments(entry, &homes).map_err(invalid)?;
             for f in entry_fragments {
                 // Compile each fragment alone, so a bad one is reported against its own entry.
                 Regex::new(&format!("(?i){f}"))
@@ -672,13 +667,7 @@ fn read_surfaces_file(location: &SurfacesLocation) -> Result<Option<String>, Scr
         path: path.clone(),
         source,
     };
-    // O_NONBLOCK: opening a FIFO for reading otherwise blocks until a writer appears, which would
-    // hang startup. Regular files ignore the flag.
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path);
-    let file = match opened {
+    let file = match system::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A dangling symlink also reports NotFound, but something IS there: a link whose
@@ -701,8 +690,7 @@ fn read_surfaces_file(location: &SurfacesLocation) -> Result<Option<String>, Scr
     // Check what was OPENED (fstat on the descriptor), not the path, so nothing can be swapped in
     // between the check and the read. Only a regular file is configuration: a FIFO, a device
     // (a link to /dev/null reads as an empty, "valid" file) or a directory is refused.
-    let meta = file.metadata().map_err(read_err)?;
-    if !meta.file_type().is_file() {
+    if !system::is_regular(&file).map_err(read_err)? {
         return Err(read_err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
@@ -723,12 +711,8 @@ fn read_surfaces_file(location: &SurfacesLocation) -> Result<Option<String>, Scr
         .map_err(|e| read_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
-/// Turn one `surfaces` entry into the regex fragments that detect it in a command.
-///
-/// A `~/rel` entry yields one fragment for `rel` wherever it appears after a path boundary, which
-/// covers `~/rel`, `$HOME/rel`, `${HOME}/rel` and an absolute home path alike. An absolute entry
-/// yields its absolute form, plus the home-relative form when it lies under `home`.
-fn surface_fragments(entry: &str, home: Option<&str>) -> Result<Vec<String>, String> {
+/// Returns the regex fragments that detect one `surfaces` entry in a command, or why the entry is refused.
+fn surface_fragments(entry: &str, homes: &[String]) -> Result<Vec<String>, String> {
     let e = entry.trim();
     if e.is_empty() {
         return Err("it is empty".into());
@@ -736,24 +720,23 @@ fn surface_fragments(entry: &str, home: Option<&str>) -> Result<Vec<String>, Str
     if e.chars().any(char::is_control) {
         return Err("it contains a control character".into());
     }
+    let homes = homes.iter().map(|h| h.trim_end_matches('/'));
+    let homes: Vec<&str> = homes.filter(|h| !h.is_empty()).collect();
     let mut fragments = Vec::new();
-    if let Some(rel) = e.strip_prefix("~/") {
-        fragments.push(path_fragment(rel)?);
-    } else if e.starts_with('~') {
-        return Err("only `~/` is supported, not `~` alone or `~user`".into());
-    } else if e.starts_with('/') {
-        let abs = e.trim_end_matches('/');
-        fragments.push(path_fragment(abs)?);
-        if let Some(h) = home
-            .map(|h| h.trim_end_matches('/'))
-            .filter(|h| !h.is_empty())
-        {
-            if let Some(rel) = abs.strip_prefix(h).and_then(|r| r.strip_prefix('/')) {
+    for path in system::entry_paths(e) {
+        if let Some(rel) = path.strip_prefix("~/") {
+            fragments.push(path_fragment(rel)?);
+        } else if path.starts_with('~') {
+            return Err("only `~/` is supported, not `~` alone or `~user`".into());
+        } else if path.starts_with('/') {
+            let abs = path.trim_end_matches('/');
+            fragments.push(path_fragment(abs)?);
+            for rel in homes.iter().filter_map(|home| system::below(abs, home)) {
                 fragments.push(path_fragment(rel)?);
             }
+        } else {
+            return Err("it must be an absolute path or start with `~/`".into());
         }
-    } else {
-        return Err("it must be an absolute path or start with `~/`".into());
     }
     Ok(fragments)
 }
@@ -818,7 +801,12 @@ fn path_fragment(path: &str) -> Result<String, String> {
         }
     }
     push_literal(&mut body, &literal);
-    Ok(format!(r"(?:^|[^\w.-]){body}(?:$|[^\w-])"))
+    let drive = if p.starts_with('/') {
+        system::DRIVE_PATTERN
+    } else {
+        ""
+    };
+    Ok(format!(r"(?:^|[^\w.-]){drive}{body}(?:$|[^\w-])"))
 }
 
 /// Append `literal` to a pattern, escaped, with each space also matching its shell-escaped form
@@ -936,13 +924,7 @@ pub fn has_secret(text: &str) -> bool {
     !text.is_empty() && (KEY_MARKER_RE.is_match(text) || rules::has_secret(text))
 }
 
-/// True if a tool command/input touches a known secret-bearing surface (fail-closed source
-/// exclusion — the caller drops the whole segment so it never reaches a model or the store).
-/// Checks the built-in universal surfaces, the config file loaded by [`init`], and anything
-/// registered via [`extra_secret_surfaces`].
-///
-/// Without a successful [`init`] it checks the built-in surfaces alone and logs a warning once,
-/// because a deployment's configured surfaces are then not in force.
+/// Returns whether a command or tool input names a secret surface: a built-in one, one that [`init`] loaded, or one from [`extra_secret_surfaces`].
 #[must_use]
 pub fn touches_secret_surface(text: &str) -> bool {
     if text.is_empty() {
@@ -953,6 +935,14 @@ pub fn touches_secret_surface(text: &str) -> bool {
             "nuvek_core::scrub::init() was not called: only the built-in secret surfaces apply"
         );
     }
+    names_surface(text)
+        || system::spellings(text)
+            .iter()
+            .any(|text| names_surface(text))
+}
+
+/// Returns whether a text, as it is spelled, names a secret surface.
+fn names_surface(text: &str) -> bool {
     // FAIL-CLOSED: a fancy-regex evaluation error (e.g. a backtrack-limit overrun) means we
     // cannot prove the text is safe, so treat it as touching a secret surface (drop the segment).
     // `unwrap_or(false)` here would be fail-OPEN and silently leak the segment into the pipeline.
@@ -970,13 +960,14 @@ pub fn touches_secret_surface(text: &str) -> bool {
 
 /// Write-boundary `gitleaks` scan of LLM-derived text. Returns true iff NO secret found.
 /// FAIL-CLOSED: fast-regex hit, gitleaks finding, spawn failure, or a scan that overruns the
-/// 30s `GITLEAKS_TIMEOUT` all yield false (quarantine).
+/// 30s limit all yield false (quarantine). On Windows it never runs `gitleaks`, so the answer is
+/// always false.
 #[must_use]
 pub fn gitleaks_clean(text: &str) -> bool {
     if has_secret(text) {
         return false;
     }
-    match gitleaks_scan("gitleaks", text, GITLEAKS_TIMEOUT) {
+    match gitleaks_scan(text) {
         Ok(clean) => clean,
         Err(reason) => {
             SCANNER_WARNING.call_once(|| {
@@ -993,67 +984,16 @@ pub fn gitleaks_clean(text: &str) -> bool {
 /// Limits the unavailable-scanner warning to one line per process.
 static SCANNER_WARNING: Once = Once::new();
 
-/// Returns whether the scanner passed the text, or why it could not decide.
-fn gitleaks_scan(program: &str, text: &str, timeout: Duration) -> Result<bool, String> {
-    let mut tmp = tempfile_txt().map_err(|e| format!("temporary file: {e}"))?;
-    tmp.file
-        .write_all(text.as_bytes())
-        .map_err(|e| format!("temporary file: {e}"))?;
-    let mut cmd = Command::new(program);
-    cmd.args([
-        "detect",
-        "--no-git",
-        "--source",
-        &tmp.path,
-        "--exit-code",
-        "1",
-        "--no-banner",
-        "--redact",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    match command_output_timeout(cmd, timeout) {
-        Ok(Some(out)) => match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(format!("{program} ended with {}", out.status)),
-        },
-        Ok(None) => Err(format!("{program} timed out after {}s", timeout.as_secs())),
-        Err(e) => Err(format!("cannot run {program}: {e}")),
-    }
+/// Returns whether `gitleaks` passed the text, or why it could not decide.
+#[cfg(unix)]
+fn gitleaks_scan(text: &str) -> Result<bool, String> {
+    gitleaks::scan("gitleaks", text, std::time::Duration::from_secs(30))
 }
 
-struct TmpTxt {
-    file: std::fs::File,
-    path: String,
-}
-impl Drop for TmpTxt {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-fn tempfile_txt() -> std::io::Result<TmpTxt> {
-    let mut path = std::env::temp_dir();
-    let unique = format!(
-        "nuvek-scrub-{}-{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    path.push(unique);
-    // Mode 0600 (like `mkstemp`): the file may transiently hold LLM-derived text
-    // the fast regex MISSED (that's why gitleaks re-scans it), so it must not be world-readable.
-    let file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    Ok(TmpTxt {
-        file,
-        path: path.to_string_lossy().into_owned(),
-    })
+/// Returns why `gitleaks` cannot scan the text here.
+#[cfg(not(unix))]
+fn gitleaks_scan(_text: &str) -> Result<bool, String> {
+    Err("running gitleaks is not supported on this system".to_owned())
 }
 
 /// Shortest value worth masking — see [`Masker::is_maskable`].
@@ -1382,26 +1322,11 @@ impl Masker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scanner that is missing or broken gives a reason that omits the text.
-    #[test]
-    fn unavailable_scanner_is_not_a_finding() {
-        let text = "plain sentence";
-        let limit = Duration::from_secs(10);
-        let missing = gitleaks_scan("/nonexistent/scanner", text, limit).unwrap_err();
-        assert!(missing.contains("cannot run"), "{missing}");
-        let broken = gitleaks_scan("ls", text, limit).unwrap_err();
-        assert!(broken.contains("ended with"), "{broken}");
-        assert!(!missing.contains(text) && !broken.contains(text));
-    }
-
-    /// Exit codes 0 and 1 are the scanner's two verdicts.
-    #[test]
-    fn scanner_verdicts_follow_the_exit_code() {
-        let limit = Duration::from_secs(10);
-        assert_eq!(gitleaks_scan("true", "x", limit), Ok(true));
-        assert_eq!(gitleaks_scan("false", "x", limit), Ok(false));
-    }
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::process::Command;
+    use std::time::Duration;
 
     /// Key-material names ending in `key`, and a YAML block whose header key is itself
     /// secret-named (`auth:`): before the fix the header swallowed the next line's key, so the
@@ -1949,7 +1874,8 @@ mod tests {
 
     /// Does `entry` (compiled on its own, outside the process-wide store) match `text`?
     fn entry_matches(entry: &str, home: Option<&str>, text: &str) -> bool {
-        let joined = surface_fragments(entry, home)
+        let home = home.map(str::to_owned);
+        let joined = surface_fragments(entry, home.as_slice())
             .expect("valid entry")
             .iter()
             .map(|f| format!("(?:{f})"))
@@ -2368,6 +2294,7 @@ mod tests {
 
     /// Exists but cannot be read: a directory, or a symlink whose target is gone.
     #[test]
+    #[cfg(unix)]
     fn an_unreadable_file_is_an_error() {
         let store = SurfaceStore::new();
         let dir = scratch_dir("unreadable");
@@ -2401,6 +2328,7 @@ mod tests {
     /// startup. It is refused at once. Run in its own process under a deadline, so a regression
     /// fails the test instead of hanging the suite.
     #[test]
+    #[cfg(unix)]
     fn isolated_a_fifo_is_refused_without_blocking() {
         isolated("isolated_a_fifo_is_refused_without_blocking", || {
             let dir = scratch_dir("fifo");
@@ -2419,6 +2347,7 @@ mod tests {
     /// A link to `/dev/null` reads as an empty, valid file that protects nothing. It is refused,
     /// because what was opened is a device, not a regular file.
     #[test]
+    #[cfg(unix)]
     fn isolated_a_link_to_dev_null_is_refused() {
         isolated("isolated_a_link_to_dev_null_is_refused", || {
             let dir = scratch_dir("devnull");
@@ -2465,6 +2394,7 @@ mod tests {
     /// A home or config directory whose name is not UTF-8 is still used: the default file is
     /// found and read, never silently skipped.
     #[test]
+    #[cfg(unix)]
     fn non_utf8_home_and_config_dirs_are_used() {
         let raw = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
         let home = raw(b"/users/caf\xe9");
@@ -2514,6 +2444,7 @@ mod tests {
     /// Through the real entry point: `$HOME`, `$XDG_CONFIG_HOME` and the explicit variable set to
     /// non-UTF-8 values in the environment itself are all honoured, never treated as unset.
     #[test]
+    #[cfg(unix)]
     fn isolated_init_honours_non_utf8_environment_values() {
         isolated("isolated_init_honours_non_utf8_environment_values", || {
             let dir = scratch_dir("non-utf8-env");
@@ -2578,6 +2509,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_file_location_follows_env_then_xdg_then_home() {
         let home = Some(PathBuf::from("/users/someone"));
         let explicit = |p: &str| SurfacesLocation {
@@ -2811,7 +2743,7 @@ mod tests {
         assert!(!entry_matches(e, None, "cat ~/.config/example-app/token"));
         // A home that is merely a prefix of another directory does not count.
         assert_eq!(
-            surface_fragments("/users/someoneelse/.x", home)
+            surface_fragments("/users/someoneelse/.x", &["/users/someone".to_owned()])
                 .expect("valid")
                 .len(),
             1

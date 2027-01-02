@@ -6,6 +6,24 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- *(scrub)* the `scrub` feature alone builds on Windows. `touches_secret_surface` reads `\` as `/`
+  there and knows the usual Windows spellings of a path (`docs/secret-surfaces.md` lists them, and
+  those it misses), `init` finds its file under `%USERPROFILE%` when `$HOME` gives no full path, and
+  `gitleaks_clean` refuses every text, because it cannot run the scanner. The `util` module is absent
+  on Windows
+- *(scrub)* `mask::Rules::with_weak_names` masks every string and number under a weak name such as `key`,
+  `sort_key` or `primary_key`, in JSON and in keyed values, even if it reads as a word. Without it the
+  output is as before. It changes nothing in plain text and streams, where a value of eight characters
+  or more under such a name is masked anyway and a shorter one is not told from prose
+
+### Changed
+
+- *(scrub)* the `scrub` feature alone no longer switches on `preserve_order` in `serde_json`. A crate
+  that relied on it for the order of its own JSON objects asks `serde_json` for that feature itself.
+  The features that write JSON still switch it on
+
 ## [1.3.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.2.0...nuvek-core-v1.3.0) - 2027-01-01
 
 ### Added
