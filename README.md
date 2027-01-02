@@ -58,7 +58,7 @@ API documentation is on docs.rs: [nuvek-core](https://docs.rs/nuvek-core),
 
 Rust 1.90 or newer. Linux only (journald, Unix file modes, process groups), except that
 `nuvek-core` with only its `scrub` feature also builds on Windows. There `gitleaks_clean` refuses
-every text, because it cannot run the scanner.
+every text, because it cannot run the scanner, and the `util` module is absent.
 
 ## Quick start
 
@@ -117,6 +117,31 @@ non-zero if it returns `Err`: there is no silent fallback.
 
 The full reference (built-in list, entry syntax, wildcard rules and every `init()` failure) is in
 [docs/secret-surfaces.md](docs/secret-surfaces.md).
+
+## Configuration: values under weak names
+
+A name such as `key`, `keys`, `key_name`, `sort_key`, `primary_key` or `cache_key` rarely names a
+secret. By default `mask::Rules::redact_text` therefore leaves a word (`{"sort_key":"created_at"}`) and
+a number readable under it in JSON. A caller that would rather lose those than show a key that reads as
+a word asks for every string and number to be masked:
+
+```rust
+use nuvek_core::scrub::mask::Rules;
+
+let rules = Rules::default().with_weak_names();
+assert_eq!(rules.redact_text(None, r#"{"key":"RBIODZTH"}"#), r#"{"key":"****DZTH"}"#);
+```
+
+`redact_keyed` then also masks a value shorter than eight characters under any name with `key` or
+`token` in it. Token counters such as `max_tokens` keep their numbers, unless they lie inside a value
+under a weak name. The setting changes nothing in these places:
+
+- **Plain text (`redact`) and text in pieces (`mask::stream`).** They already mask a value of eight
+  characters or more after such a name, a word too. A shorter one stays readable, as it does after
+  `password`, because plain text does not show whether `key: it` is a name with its value or prose.
+- **`redact_keyed_shown`.** It exists to leave plain words readable.
+- **`structured::mask_json`.** It takes no rules: its caller decides about each string, and gets the
+  numbers under clearly secret names only.
 
 ## Related projects
 

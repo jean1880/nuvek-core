@@ -8,6 +8,8 @@ mod example;
 mod json;
 #[path = "score/stream.rs"]
 mod stream;
+#[path = "score/weak.rs"]
+mod weak;
 
 use base64::Engine;
 use nuvek_core::scrub::{mask, redact, redact_config};

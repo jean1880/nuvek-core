@@ -12,6 +12,10 @@ All notable changes to `nuvek-core` are documented here. The format is based on
   there, `init` finds its file under `%USERPROFILE%` when `$HOME` gives no full path, and
   `gitleaks_clean` refuses every text, because it cannot run the scanner. The `util` module is absent
   on Windows
+- *(scrub)* `mask::Rules::with_weak_names` masks every string and number under a weak name such as `key`,
+  `sort_key` or `primary_key`, in JSON and in keyed values, even if it reads as a word. Without it the
+  output is as before. It changes nothing in plain text and streams, where a value of eight characters
+  or more under such a name is masked anyway and a shorter one is not told from prose
 
 ### Changed
 
