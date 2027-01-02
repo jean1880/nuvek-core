@@ -7,25 +7,17 @@
 
 use std::time::Duration;
 
-/// Starts a client that trusts the bundled Mozilla root certificates only.
-fn builder(timeout: Duration) -> reqwest::Result<reqwest::ClientBuilder> {
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .map(|der| reqwest::Certificate::from_der(der))
-        .collect::<reqwest::Result<Vec<_>>>()?;
-    Ok(reqwest::Client::builder()
-        .timeout(timeout)
-        .tls_certs_only(roots))
-}
-
 /// An HTTP client with a default request `timeout` and rustls TLS.
 pub fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    builder(timeout)?.build()
+    reqwest::Client::builder().timeout(timeout).build()
 }
 
 /// Like [`client`] but also sets a `User-Agent` (for APIs that require or log one).
 pub fn client_with_agent(timeout: Duration, user_agent: &str) -> reqwest::Result<reqwest::Client> {
-    builder(timeout)?.user_agent(user_agent).build()
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .build()
 }
 
 #[cfg(test)]

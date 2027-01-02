@@ -1,6 +1,6 @@
 [package]
 name = "nuvek-core"
-version = "1.2.0"
+version = "1.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,7 +18,7 @@ description = "Portable mechanism for small operational tools: environment primi
 [features]
 default = ["scrub", "log", "metrics", "git", "tracing"]
 # `env`, `error` and `util` are always present: they are the crate's spine and cost nothing.
-net = ["dep:reqwest", "dep:tokio", "dep:webpki-root-certs"]
+net = ["dep:reqwest", "dep:tokio"]
 ssh = []
 scrub = [
     "dep:regex",
@@ -62,7 +62,6 @@ sha2 = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
-webpki-root-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

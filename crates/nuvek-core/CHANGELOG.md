@@ -6,6 +6,8 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.2.0...nuvek-core-v1.3.0) - 2027-01-01
+
 ### Added
 
 - *(scrub)* `scrub::mask` removes secrets from text that a program shows or stores, leaving `****`
