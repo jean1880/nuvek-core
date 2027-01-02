@@ -1,6 +1,40 @@
+#[cfg(windows)]
+use regex::Regex;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::LazyLock;
+
+#[cfg(unix)]
+pub(super) const DRIVE_PATTERN: &str = "";
+#[cfg(windows)]
+pub(super) const DRIVE_PATTERN: &str = r"(?:/[?.]{1,2}/UNC|(?:/mnt|/cygdrive)?/[a-z])?";
+
+#[cfg(windows)]
+static DRIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/(?:[?.]{1,2}/UNC|(?:(?:[?.]{1,2}|mnt|cygdrive)/)?[a-z]:?)(?:/|$)")
+        .expect("DRIVE_RE is a valid compile-time constant")
+});
+
+#[cfg(windows)]
+static FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:%|!|\$(?:env:)?|\$\{(?:env:)?)(appdata|localappdata|programdata|allusersprofile)[%!}]?/",
+    )
+    .expect("FOLDER_RE is a valid compile-time constant")
+});
+
+#[cfg(windows)]
+static DOT_BEFORE_SLASH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([^/.\s])\./").expect("DOT_BEFORE_SLASH_RE is a valid compile-time constant")
+});
+
+#[cfg(windows)]
+static DOTS_AT_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([^/.\s])[. ]*\.($|[^\w./*?-])")
+        .expect("DOTS_AT_END_RE is a valid compile-time constant")
+});
 
 /// Opens a file for reading without waiting for a writer.
 #[cfg(unix)]
@@ -63,18 +97,31 @@ pub(super) fn home() -> Option<PathBuf> {
     home.or_else(|| super::path_var("USERPROFILE"))
 }
 
-/// Returns the text with Windows paths spelled as surfaces are, if that changes it.
+/// Returns the other spellings of a text in which to look for surfaces.
 #[cfg(unix)]
-pub(super) fn with_slashes(_text: &str) -> Option<String> {
-    None
+pub(super) fn spellings(_text: &str) -> Vec<String> {
+    Vec::new()
 }
 
-/// Returns the text with Windows paths spelled as surfaces are, if that changes it.
+/// Returns the text with `/` as its only separator, and that text with its paths as Windows resolves them.
 #[cfg(windows)]
-pub(super) fn with_slashes(text: &str) -> Option<String> {
-    if !text.contains('\\') {
-        return None;
-    }
+pub(super) fn spellings(text: &str) -> Vec<String> {
+    let slashed = with_slashes(text);
+    let folders = FOLDER_RE.replace_all(&slashed, |found: &regex::Captures| {
+        match found[1].to_ascii_lowercase().as_str() {
+            "appdata" => "/AppData/Roaming/",
+            "localappdata" => "/AppData/Local/",
+            _ => "/ProgramData/",
+        }
+    });
+    let inner = DOT_BEFORE_SLASH_RE.replace_all(&folders, "${1}/");
+    let resolved = DOTS_AT_END_RE.replace_all(&inner, "${1}${2}").into_owned();
+    vec![slashed, resolved]
+}
+
+/// Returns the text with one `/` for each run of separators.
+#[cfg(windows)]
+fn with_slashes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let separator = matches!(c, '/' | '\\');
@@ -84,23 +131,68 @@ pub(super) fn with_slashes(text: &str) -> Option<String> {
             out.push('/');
         }
     }
-    Some(out)
+    out
 }
 
-/// Returns a home directory as an entry of a surfaces file spells it.
+/// Returns the paths to look for when a surfaces file has this entry.
 #[cfg(unix)]
-pub(super) fn as_entry(home: &str) -> String {
-    home.to_owned()
+pub(super) fn entry_paths(entry: &str) -> Vec<String> {
+    vec![entry.to_owned()]
 }
 
-/// Returns a home directory as an entry of a surfaces file spells it, without its drive.
+/// Returns the paths to look for when a surfaces file has this entry, first the one without a drive.
 #[cfg(windows)]
-pub(super) fn as_entry(home: &str) -> String {
-    let path = with_slashes(home).unwrap_or_else(|| home.to_owned());
-    match path.split_once(':') {
-        Some((_, rest)) => rest.to_owned(),
-        None => path,
+pub(super) fn entry_paths(entry: &str) -> Vec<String> {
+    let slashed = with_slashes(entry);
+    let mut path = DOT_BEFORE_SLASH_RE
+        .replace_all(&slashed, "${1}/")
+        .into_owned();
+    let end = path.trim_end_matches(['.', ' ']);
+    if !end.ends_with('/') {
+        path.truncate(end.len());
     }
+    let without_drive = DRIVE_RE.replace(&path, "/").into_owned();
+    if without_drive == path {
+        vec![path]
+    } else {
+        vec![without_drive, path]
+    }
+}
+
+/// Returns the home directory as the path of an entry spells it.
+#[cfg(unix)]
+pub(super) fn entry_homes(home: Option<&Path>) -> Vec<String> {
+    let home = home.and_then(Path::to_str).map(str::to_owned);
+    home.into_iter().collect()
+}
+
+/// Returns the home directory and `USERPROFILE` as the paths of entries spell them.
+#[cfg(windows)]
+pub(super) fn entry_homes(home: Option<&Path>) -> Vec<String> {
+    let profile = super::path_var("USERPROFILE").filter(|home| home.is_absolute());
+    let homes = home.map(Path::to_owned).into_iter().chain(profile);
+    homes
+        .filter_map(|home| {
+            entry_paths(&format!("/{}", home.to_str()?))
+                .into_iter()
+                .next()
+        })
+        .collect()
+}
+
+/// Returns the part of a path below a home directory.
+#[cfg(unix)]
+pub(super) fn below<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    path.strip_prefix(home)?.strip_prefix('/')
+}
+
+/// Returns the part of a path below a home directory, whatever the case of the letters.
+#[cfg(windows)]
+pub(super) fn below<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    home.split('/').try_fold(path, |rest, folder| {
+        let (first, rest) = rest.split_once('/')?;
+        (first.to_lowercase() == folder.to_lowercase()).then_some(rest)
+    })
 }
 
 #[cfg(all(test, windows))]
@@ -157,7 +249,7 @@ mod tests {
             let home = std::env::temp_dir().join(format!("nuvek-profile-{}", std::process::id()));
             let config = home.join(r".config\nuvek");
             std::fs::create_dir_all(&config).unwrap();
-            let below = as_entry(home.to_str().unwrap());
+            let below = entry_homes(Some(&home)).remove(0);
             let entries = format!("surfaces = ['{below}/.app/token', '/ProgramData/app/*.secret']");
             std::fs::write(config.join("secret-surfaces.toml"), entries).unwrap();
             std::env::set_var("USERPROFILE", &home);
@@ -173,6 +265,142 @@ mod tests {
                 assert!(touches_secret_surface(hit), "{hit}");
             }
             assert!(!touches_secret_surface(r"type ~\.app\tokens"));
+        });
+    }
+
+    #[test]
+    fn built_in_surfaces_are_found_despite_ignored_dots_and_separators() {
+        let missed: Vec<_> = [
+            r"type C:\Users\someone\.ssh.\id_rsa",
+            r"type C:\Users\someone\.aws.\credentials",
+            r"type C:\Users\someone\\.docker\\config.json.",
+            r"type C:/Users/someone/.kube//config",
+            r"type C:\stack\prod.env.",
+            r#"type "C:\stack\prod.env. .""#,
+            r"type \\?\C:\Users\someone\.aws\credentials",
+            r"type \\.\c:\Users\someone\.pgpass",
+        ]
+        .into_iter()
+        .filter(|hit| !touches_secret_surface(hit))
+        .collect();
+        assert!(missed.is_empty(), "{missed:#?}");
+        for miss in [r"cd ..\aws.\credentials", r"type C:\src\process.env.HOME"] {
+            assert!(!touches_secret_surface(miss), "{miss}");
+        }
+    }
+
+    #[test]
+    fn an_entry_is_found_in_every_windows_spelling_of_its_path() {
+        const CASES: &[(&str, &[&str])] = &[
+            (
+                "//server/share/vault/unc",
+                &[
+                    r"type \\server\share\vault\unc",
+                    r"type \\SERVER\Share\vault\unc",
+                    r#"{"path":"\\\\server\\share\\vault\\unc"}"#,
+                    r"type \\?\UNC\server\share\vault\unc",
+                    r"type \\.\unc\server\share\vault\unc",
+                    "cat //server/share/vault/unc",
+                ],
+            ),
+            (
+                "//?/UNC/server/share/long-unc",
+                &[r"type \\server\share\long-unc"],
+            ),
+            (
+                "/users/someone/.app/folded",
+                &[
+                    r"type ~\.app\folded",
+                    r"type %USERPROFILE%\.app\folded",
+                    r"type $env:USERPROFILE\.app\folded",
+                    r"type c:\USERS\SOMEONE\.app\folded",
+                ],
+            ),
+            ("/C:/Users/Someone/.app/drive", &[r"type ~\.app\drive"]),
+            ("/c/Users/Someone/.app/shell", &[r"type ~\.app\shell"]),
+            ("/Profiles/me/.app/second", &[r"type ~\.app\second"]),
+            (
+                "/ProgramData/app/plain",
+                &[
+                    r"type C:\ProgramData\app\plain",
+                    r"type d:/ProgramData\app/plain",
+                    r"type C:\ProgramData\\app\plain",
+                    "type C:/ProgramData//app/plain",
+                    r"type C:\ProgramData.\app\plain.",
+                    r"type \\?\C:\ProgramData\app\plain",
+                    r"type \\.\C:\ProgramData\app\plain",
+                    r"type \\server\c$\ProgramData\app\plain",
+                    "cat /c/ProgramData/app/plain",
+                    "cat /mnt/c/ProgramData/app/plain",
+                    "cat /cygdrive/c/ProgramData/app/plain",
+                    r"type %ProgramData%\app\plain",
+                    r"type $env:ProgramData\app\plain",
+                    r"type ${env:ProgramData}\app\plain",
+                ],
+            ),
+            (
+                r"/ProgramData\app//mixed.",
+                &[r"type C:\ProgramData\app\mixed"],
+            ),
+            (
+                "/C:/ProgramData/app/lettered",
+                &[r"type D:\ProgramData\app\lettered"],
+            ),
+            (
+                "//?/C:/ProgramData/app/long",
+                &[r"type C:\ProgramData\app\long"],
+            ),
+            (
+                "~/AppData/Roaming/app/roaming",
+                &[
+                    r"type %APPDATA%\app\roaming",
+                    r"type $env:AppData\app\roaming",
+                ],
+            ),
+            (
+                "~/AppData/Local/app/local",
+                &[r"type %LocalAppData%\app\local"],
+            ),
+        ];
+        let name = "scrub::system::tests::an_entry_is_found_in_every_windows_spelling_of_its_path";
+        crate::test_isolation::isolated(name, || {
+            let file = std::env::temp_dir().join(format!("nuvek-entries-{}", std::process::id()));
+            let entries: String = CASES.iter().map(|(e, _)| format!("'{e}',")).collect();
+            std::fs::write(&file, format!("surfaces = [{entries}]")).unwrap();
+            std::env::set_var(SURFACES_FILE_ENV, &file);
+            std::env::set_var("HOME", r"C:\Users\Someone");
+            std::env::set_var("USERPROFILE", r"D:\profiles\Me\");
+            assert!(extra_secret_surfaces([r"%APPDATA%/own\."]).unwrap());
+            let report = init();
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(report.unwrap().entries, CASES.len());
+            let hits = CASES.iter().flat_map(|(_, hits)| *hits);
+            let missed: Vec<_> = hits.filter(|hit| !touches_secret_surface(hit)).collect();
+            assert!(missed.is_empty(), "{missed:#?}");
+            assert!(touches_secret_surface(r"type %APPDATA%\own."));
+            for miss in [
+                r"type \\server\share\vault\uncle",
+                r"type C:\Users\Someone2\app\folded",
+                r"type C:\other\ProgramData\app\plain",
+                r"type %APPDATA%\app\local",
+            ] {
+                assert!(!touches_secret_surface(miss), "{miss}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_entry_that_names_only_a_drive_is_refused() {
+        let name = "scrub::system::tests::an_entry_that_names_only_a_drive_is_refused";
+        crate::test_isolation::isolated(name, || {
+            let file = std::env::temp_dir().join(format!("nuvek-drive-{}", std::process::id()));
+            std::env::set_var(SURFACES_FILE_ENV, &file);
+            for entry in ["/C:", "/C:/", "//?/C:/", r"/C:\*"] {
+                std::fs::write(&file, format!("surfaces = ['{entry}']")).unwrap();
+                let refused = matches!(init(), Err(ScrubConfigError::InvalidEntry { .. }));
+                assert!(refused, "{entry}");
+            }
+            std::fs::remove_file(&file).unwrap();
         });
     }
 }

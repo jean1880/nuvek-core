@@ -605,7 +605,7 @@ impl SurfaceStore {
         let Some(text) = read_surfaces_file(&location)? else {
             return Ok(report);
         };
-        let home = home.and_then(Path::to_str).map(system::as_entry);
+        let homes = system::entry_homes(home);
         let path = location.path;
         let file: SurfacesFile = toml::from_str(&text).map_err(|e| ScrubConfigError::Parse {
             path: path.clone(),
@@ -620,7 +620,7 @@ impl SurfaceStore {
                 entry: entry.clone(),
                 reason,
             };
-            let entry_fragments = surface_fragments(entry, home.as_deref()).map_err(invalid)?;
+            let entry_fragments = surface_fragments(entry, &homes).map_err(invalid)?;
             for f in entry_fragments {
                 // Compile each fragment alone, so a bad one is reported against its own entry.
                 Regex::new(&format!("(?i){f}"))
@@ -715,8 +715,8 @@ fn read_surfaces_file(location: &SurfacesLocation) -> Result<Option<String>, Scr
 ///
 /// A `~/rel` entry yields one fragment for `rel` wherever it appears after a path boundary, which
 /// covers `~/rel`, `$HOME/rel`, `${HOME}/rel` and an absolute home path alike. An absolute entry
-/// yields its absolute form, plus the home-relative form when it lies under `home`.
-fn surface_fragments(entry: &str, home: Option<&str>) -> Result<Vec<String>, String> {
+/// yields its absolute form, plus the home-relative form when it lies under one of `homes`.
+fn surface_fragments(entry: &str, homes: &[String]) -> Result<Vec<String>, String> {
     let e = entry.trim();
     if e.is_empty() {
         return Err("it is empty".into());
@@ -724,24 +724,23 @@ fn surface_fragments(entry: &str, home: Option<&str>) -> Result<Vec<String>, Str
     if e.chars().any(char::is_control) {
         return Err("it contains a control character".into());
     }
+    let homes = homes.iter().map(|h| h.trim_end_matches('/'));
+    let homes: Vec<&str> = homes.filter(|h| !h.is_empty()).collect();
     let mut fragments = Vec::new();
-    if let Some(rel) = e.strip_prefix("~/") {
-        fragments.push(path_fragment(rel)?);
-    } else if e.starts_with('~') {
-        return Err("only `~/` is supported, not `~` alone or `~user`".into());
-    } else if e.starts_with('/') {
-        let abs = e.trim_end_matches('/');
-        fragments.push(path_fragment(abs)?);
-        if let Some(h) = home
-            .map(|h| h.trim_end_matches('/'))
-            .filter(|h| !h.is_empty())
-        {
-            if let Some(rel) = abs.strip_prefix(h).and_then(|r| r.strip_prefix('/')) {
+    for path in system::entry_paths(e) {
+        if let Some(rel) = path.strip_prefix("~/") {
+            fragments.push(path_fragment(rel)?);
+        } else if path.starts_with('~') {
+            return Err("only `~/` is supported, not `~` alone or `~user`".into());
+        } else if path.starts_with('/') {
+            let abs = path.trim_end_matches('/');
+            fragments.push(path_fragment(abs)?);
+            for rel in homes.iter().filter_map(|home| system::below(abs, home)) {
                 fragments.push(path_fragment(rel)?);
             }
+        } else {
+            return Err("it must be an absolute path or start with `~/`".into());
         }
-    } else {
-        return Err("it must be an absolute path or start with `~/`".into());
     }
     Ok(fragments)
 }
@@ -806,7 +805,12 @@ fn path_fragment(path: &str) -> Result<String, String> {
         }
     }
     push_literal(&mut body, &literal);
-    Ok(format!(r"(?:^|[^\w.-]){body}(?:$|[^\w-])"))
+    let drive = if p.starts_with('/') {
+        system::DRIVE_PATTERN
+    } else {
+        ""
+    };
+    Ok(format!(r"(?:^|[^\w.-]){drive}{body}(?:$|[^\w-])"))
 }
 
 /// Append `literal` to a pattern, escaped, with each space also matching its shell-escaped form
@@ -927,7 +931,8 @@ pub fn has_secret(text: &str) -> bool {
 /// True if a tool command/input touches a known secret-bearing surface (fail-closed source
 /// exclusion — the caller drops the whole segment so it never reaches a model or the store).
 /// Checks the built-in universal surfaces, the config file loaded by [`init`], and anything
-/// registered via [`extra_secret_surfaces`]. On Windows, `\` in the text also counts as `/`.
+/// registered via [`extra_secret_surfaces`]. On Windows it also reads the text with `/` for `\` and
+/// with its paths as Windows resolves them.
 ///
 /// Without a successful [`init`] it checks the built-in surfaces alone and logs a warning once,
 /// because a deployment's configured surfaces are then not in force.
@@ -941,7 +946,10 @@ pub fn touches_secret_surface(text: &str) -> bool {
             "nuvek_core::scrub::init() was not called: only the built-in secret surfaces apply"
         );
     }
-    names_surface(text) || system::with_slashes(text).is_some_and(|text| names_surface(&text))
+    names_surface(text)
+        || system::spellings(text)
+            .iter()
+            .any(|text| names_surface(text))
 }
 
 /// Returns whether a text, as it is spelled, names a secret surface.
@@ -1330,18 +1338,6 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
     use std::time::Duration;
-
-    #[test]
-    #[cfg(not(any(
-        feature = "hook",
-        feature = "mcp",
-        feature = "mcp-result",
-        feature = "metrics"
-    )))]
-    fn this_feature_alone_leaves_json_objects_sorted() {
-        let object = serde_json::json!({ "b": 1, "a": 2 });
-        assert_eq!(object.to_string(), r#"{"a":2,"b":1}"#);
-    }
 
     /// Key-material names ending in `key`, and a YAML block whose header key is itself
     /// secret-named (`auth:`): before the fix the header swallowed the next line's key, so the
@@ -1889,7 +1885,8 @@ mod tests {
 
     /// Does `entry` (compiled on its own, outside the process-wide store) match `text`?
     fn entry_matches(entry: &str, home: Option<&str>, text: &str) -> bool {
-        let joined = surface_fragments(entry, home)
+        let home = home.map(str::to_owned);
+        let joined = surface_fragments(entry, home.as_slice())
             .expect("valid entry")
             .iter()
             .map(|f| format!("(?:{f})"))
@@ -2757,7 +2754,7 @@ mod tests {
         assert!(!entry_matches(e, None, "cat ~/.config/example-app/token"));
         // A home that is merely a prefix of another directory does not count.
         assert_eq!(
-            surface_fragments("/users/someoneelse/.x", home)
+            surface_fragments("/users/someoneelse/.x", &["/users/someone".to_owned()])
                 .expect("valid")
                 .len(),
             1

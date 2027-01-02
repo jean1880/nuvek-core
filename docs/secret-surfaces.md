@@ -46,10 +46,34 @@ call wins), and it works alongside the file: both stay in force, whichever was s
 ## On Windows
 
 `%USERPROFILE%` stands for `$HOME` if that is unset or not a full path. Entries keep the form above,
-without a drive: `/ProgramData/example-app/*.secret` covers that folder on every drive. A command
-matches a built-in surface, an entry or a pattern in code with `\` or `/` between the components of
-its path. The surfaces file is refused unless it is a regular file on a disk, so `NUL` and named
-pipes are errors.
+without a drive: `/ProgramData/example-app/*.secret` covers that folder on every drive, and a drive
+in an entry (`/C:/…`) is ignored. `//server/share/example-app/token` names a file on a network share.
+An absolute entry below `$HOME` or `%USERPROFILE%`, in any letter case, also matches its `~/` form.
+The surfaces file is refused unless it is a regular file on a disk, so `NUL` and named pipes are
+errors.
+
+A built-in surface, an entry and a pattern in code match a command whatever it has for:
+
+- separators: `\`, `/`, a mix of them, or several in a row;
+- the home directory: `~\`, `%USERPROFILE%\`, `$env:USERPROFILE\` or the full path;
+- a dot at the end of a directory name, and dots and spaces at the end of a path, which Windows
+  ignores;
+- `%ProgramData%`, `%ALLUSERSPROFILE%`, `%APPDATA%` and `%LOCALAPPDATA%`, also as `$env:…`, at their
+  default locations.
+
+An absolute entry also matches after a drive in either letter case, `\\?\`, `\\.\`, `\\?\UNC\`, and the
+`/c/`, `/mnt/c/` and `/cygdrive/c/` of Unix shells.
+
+These spellings are **not** recognised, so a command that uses one can pass:
+
+- a short name (`PROGRA~1`, `SSH~1`);
+- other variables (`%PUBLIC%`, `%ProgramFiles%`, one that the command sets itself), and the four
+  folders above if they were moved;
+- `\\?\GLOBALROOT\…` and other device paths, a drive made with `subst` or mapped to a share, and a
+  link or junction;
+- `.` or `..` between the components of a path, unless a whole surface follows it;
+- a directory named with its stream (`.aws::$INDEX_ALLOCATION\credentials`);
+- an escape character or quotes within a name (`.a^ws`), and encoded commands.
 
 ## What `init()` guarantees
 

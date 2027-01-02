@@ -9,7 +9,8 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 ### Added
 
 - *(scrub)* the `scrub` feature alone builds on Windows. `touches_secret_surface` reads `\` as `/`
-  there, `init` finds its file under `%USERPROFILE%` when `$HOME` gives no full path, and
+  there and knows the usual Windows spellings of a path (`docs/secret-surfaces.md` lists them, and
+  those it misses), `init` finds its file under `%USERPROFILE%` when `$HOME` gives no full path, and
   `gitleaks_clean` refuses every text, because it cannot run the scanner. The `util` module is absent
   on Windows
 - *(scrub)* `mask::Rules::with_weak_names` masks every string and number under a weak name such as `key`,
