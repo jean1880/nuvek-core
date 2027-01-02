@@ -133,13 +133,13 @@ assert_eq!(rules.redact_text(None, r#"{"key":"RBIODZTH"}"#), r#"{"key":"****DZTH
 ```
 
 `redact_keyed` then also masks a value shorter than eight characters under any name with `key` or
-`token` in it. Token counters such as `max_tokens` keep their numbers, unless they lie inside a value
-under a weak name. The setting changes nothing in these places:
+`token` in it. So does `redact_keyed_shown`, except for a value that reads as plain words
+(`created_at`), which it still leaves readable. Token counters such as `max_tokens` keep their numbers,
+unless they lie inside a value under a weak name. The setting changes nothing in these places:
 
 - **Plain text (`redact`) and text in pieces (`mask::stream`).** They already mask a value of eight
   characters or more after such a name, a word too. A shorter one stays readable, as it does after
   `password`, because plain text does not show whether `key: it` is a name with its value or prose.
-- **`redact_keyed_shown`.** It exists to leave plain words readable.
 - **`structured::mask_json`.** It takes no rules: its caller decides about each string, and gets the
   numbers under clearly secret names only.
 

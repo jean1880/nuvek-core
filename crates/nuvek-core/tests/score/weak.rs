@@ -23,7 +23,6 @@ const SHAPES: &[&str] = &[
     r#"["--N=@"]"#,
 ];
 
-/// How many values of each kind the default rules mask; the setting masks all.
 const WEAK_BASELINE: &[(&str, usize)] = &[
     ("capitals", 17),
     ("word", 0),

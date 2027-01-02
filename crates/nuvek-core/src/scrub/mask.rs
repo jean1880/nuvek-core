@@ -73,7 +73,7 @@ impl Rules {
         Ok(self)
     }
 
-    /// Masks every string and number under a weak name such as `key` or `sort_key` in JSON and in keyed values, but changes nothing in plain text or streams.
+    /// Masks every string and number under a weak name such as `key` or `sort_key` in JSON and in keyed values, except plain words in `redact_keyed_shown`, but changes nothing in plain text or streams.
     #[must_use]
     pub fn with_weak_names(mut self) -> Self {
         self.weak_names = true;
@@ -1142,6 +1142,10 @@ mod tests {
             for value in ["asc", "x1", "1234"] {
                 assert_eq!(redact_keyed(name, value), value);
                 assert_eq!(strict.redact_keyed(name, value), "****", "{name}");
+            }
+            for value in ["x1", "1234"] {
+                assert_eq!(redact_keyed_shown(name, value), value);
+                assert_eq!(strict.redact_keyed_shown(name, value), "****", "{name}");
             }
             assert_eq!(strict.redact_keyed(name, ""), "");
             assert_eq!(strict.redact_keyed_shown(name, "created_at"), "created_at");
