@@ -43,6 +43,14 @@ very short `~/` entry such as `~/bin` also matches `/usr/bin`: name the specific
 fragments for surfaces a path cannot express, such as a CLI subcommand. It is one-shot (the first
 call wins), and it works alongside the file: both stay in force, whichever was set up first.
 
+## On Windows
+
+`%USERPROFILE%` stands for `$HOME` if that is unset or not a full path. Entries keep the form above,
+without a drive: `/ProgramData/example-app/*.secret` covers that folder on every drive. A command
+matches a built-in surface, an entry or a pattern in code with `\` or `/` between the components of
+its path. The surfaces file is refused unless it is a regular file on a disk, so `NUL` and named
+pipes are errors.
+
 ## What `init()` guarantees
 
 ```rust

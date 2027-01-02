@@ -31,21 +31,19 @@ scrub = [
     "dep:toml",
 ]
 log = ["dep:chrono"]
-metrics = ["dep:serde", "dep:serde_json"]
+metrics = ["dep:serde", "dep:serde_json", "serde_json/preserve_order"]
 git = []
 tracing = ["dep:tracing-subscriber"]
-mcp = ["dep:tokio", "dep:serde_json"]
+mcp = ["dep:tokio", "dep:serde_json", "serde_json/preserve_order"]
 # Map a tool's Result onto an MCP CallToolResult, setting is_error on failure.
-mcp-result = ["dep:rmcp", "dep:serde_json"]
-hook = ["dep:serde_json"]
+mcp-result = ["dep:rmcp", "dep:serde_json", "serde_json/preserve_order"]
+hook = ["dep:serde_json", "serde_json/preserve_order"]
 digest = ["dep:sha2"]
 # OpenAI-compatible LLM gateway client with route counters (needs http + metrics).
 gateway = ["net", "metrics", "dep:serde_json"]
 
 [dependencies]
 anyhow.workspace = true
-# Process-group kill in `util::command_output_timeout`, and O_NONBLOCK for `scrub::init`.
-libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -62,6 +60,9 @@ sha2 = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

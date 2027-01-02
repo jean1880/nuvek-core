@@ -6,6 +6,19 @@ All notable changes to `nuvek-core` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- *(scrub)* the `scrub` feature alone builds on Windows. `touches_secret_surface` reads `\` as `/`
+  there, `init` finds its file under `%USERPROFILE%` when `$HOME` gives no full path, and
+  `gitleaks_clean` refuses every text, because it cannot run the scanner. The `util` module is absent
+  on Windows
+
+### Changed
+
+- *(scrub)* the `scrub` feature alone no longer switches on `preserve_order` in `serde_json`. A crate
+  that relied on it for the order of its own JSON objects asks `serde_json` for that feature itself.
+  The features that write JSON still switch it on
+
 ## [1.3.0](https://github.com/jean1880/nuvek-core/compare/nuvek-core-v1.2.0...nuvek-core-v1.3.0) - 2027-01-01
 
 ### Added

@@ -56,7 +56,9 @@ API documentation is on docs.rs: [nuvek-core](https://docs.rs/nuvek-core),
 [nuvek-chroma](https://docs.rs/nuvek-chroma), [nuvek-neo4j](https://docs.rs/nuvek-neo4j),
 [nuvek-ollama](https://docs.rs/nuvek-ollama).
 
-Rust 1.90 or newer. Linux only (journald, Unix file modes, process groups).
+Rust 1.90 or newer. Linux only (journald, Unix file modes, process groups), except that
+`nuvek-core` with only its `scrub` feature also builds on Windows. There `gitleaks_clean` refuses
+every text, because it cannot run the scanner.
 
 ## Quick start
 
